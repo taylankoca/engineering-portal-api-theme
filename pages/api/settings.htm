@@ -1,0 +1,388 @@
+title = "API Settings"
+url = "/api/settings/:section?/:id?/:action?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\UserManager\Models\Notification;
+use Livstag\UserManager\Models\Feedback;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PATCH, PUT, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $method = Request::method();
+    $section = strtolower(trim((string) $this->param('section')));
+    $id = trim((string) $this->param('id'));
+    $action = strtolower(trim((string) $this->param('action')));
+
+    if ($section === '') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $unread = 0;
+        if ($this->notificationsReady()) {
+            $unread = Notification::where('user_id', $user->id)->whereNull('read_at')->count();
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'profile' => $this['api']->alterApiUserOnboardingResponse($user),
+            'preferences' => $this->readPreferences($user),
+            'unread_count' => $unread,
+        ]);
+    }
+
+    switch ($section) {
+        case 'profile':
+            return $this->handleProfile($user, $method);
+
+        case 'password':
+            return $this->handlePassword($user, $method);
+
+        case 'preferences':
+            return $this->handlePreferences($user, $method);
+
+        case 'notifications':
+            return $this->handleNotifications($user, $method, $id, $action);
+
+        case 'feedback':
+            return $this->handleFeedback($user, $method);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen bölüm: ' . $section, 404);
+}
+
+function handleProfile($user, $method)
+{
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'profile' => $this['api']->alterApiUserOnboardingResponse($user),
+        ]);
+    }
+
+    if ($method !== 'PATCH' && $method !== 'PUT') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $allowed = [
+        'first_name', 'last_name', 'title', 'phone', 'extension', 'location',
+        'email_personal', 'birthday', 'employment_at', 'blood_type',
+        'home_address', 'emergency_contact_name', 'emergency_contact_phone',
+        'tckn', 'relation',
+    ];
+
+    foreach ($allowed as $field) {
+        if (array_key_exists($field, $payload)) {
+            $user->{$field} = $payload[$field];
+        }
+    }
+
+    $user->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'profile' => $this['api']->alterApiUserOnboardingResponse($user->fresh()),
+        'message' => 'Profil güncellendi',
+    ]);
+}
+
+function handlePassword($user, $method)
+{
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $currentPassword = $payload['current_password'] ?? null;
+    $newPassword = $payload['password'] ?? null;
+    $passwordConfirmation = $payload['password_confirmation'] ?? null;
+
+    if (!$currentPassword || !$newPassword || !$passwordConfirmation) {
+        return $this['api']->alterApiError('current_password, password ve password_confirmation alanları gereklidir', 422);
+    }
+
+    if (!Hash::check($currentPassword, $user->password)) {
+        return $this['api']->alterApiError('Mevcut şifre yanlış', 403);
+    }
+
+    if (strlen($newPassword) < 8) {
+        return $this['api']->alterApiError('Yeni şifre en az 8 karakter olmalıdır', 422);
+    }
+
+    if ($newPassword !== $passwordConfirmation) {
+        return $this['api']->alterApiError('Yeni şifre ve tekrarı eşleşmiyor', 422);
+    }
+
+    $user->password = $newPassword;
+    $user->password_confirmation = $passwordConfirmation;
+    $user->save();
+
+    return $this['api']->alterApiJson(['success' => true, 'message' => 'Şifre başarıyla güncellendi']);
+}
+
+function handlePreferences($user, $method)
+{
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'preferences' => $this->readPreferences($user),
+        ]);
+    }
+
+    if ($method !== 'PATCH' && $method !== 'PUT') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $defaults = $this->preferenceDefaults();
+    $updates = [];
+
+    foreach ($payload as $key => $value) {
+        if (!array_key_exists($key, $defaults)) {
+            continue;
+        }
+
+        $updates[$key] = is_bool($defaults[$key]) ? (bool) $value : trim((string) $value);
+    }
+
+    if (empty($updates)) {
+        return $this['api']->alterApiError(
+            'Geçerli tercih alanı gönderilmedi. Kabul edilen alanlar: ' . implode(', ', array_keys($defaults)),
+            422
+        );
+    }
+
+    $this->writePreferences($user, $updates);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'preferences' => $this->readPreferences($user->fresh()),
+        'message' => 'Tercihler güncellendi',
+    ]);
+}
+
+function notificationsReady()
+{
+    if (!class_exists(Notification::class)) {
+        return false;
+    }
+
+    return Schema::hasTable('livstag_usermanager_notifications');
+}
+
+function handleNotifications($user, $method, $id, $action)
+{
+    if (!$this->notificationsReady()) {
+        if ($method === 'GET' && $id === '') {
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'notifications' => [],
+            ]);
+        }
+
+        return $this['api']->alterApiError('Bildirim tablosu henüz kurulmadı', 503);
+    }
+
+    if ($id === '') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $onlyUnread = Request::get('unread') === '1' || Request::get('unread') === 'true';
+        $query = Notification::where('user_id', $user->id)->orderBy('created_at', 'desc');
+
+        if ($onlyUnread) {
+            $query->whereNull('read_at');
+        }
+
+        $items = $query->limit(100)->get()->map(function ($note) {
+            return $this->formatNotification($note);
+        });
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'notifications' => $items,
+        ]);
+    }
+
+    if (strtolower($id) === 'read-all') {
+        if ($method !== 'POST' && $method !== 'PATCH') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $affected = Notification::where('user_id', $user->id)
+            ->whereNull('read_at')
+            ->update(['read_at' => now()]);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'updated' => $affected,
+            'message' => 'Tüm bildirimler okundu olarak işaretlendi',
+        ]);
+    }
+
+    if (!ctype_digit($id)) {
+        return $this['api']->alterApiError('Geçersiz bildirim kimliği', 404);
+    }
+
+    $note = Notification::where('user_id', $user->id)->find((int) $id);
+    if (!$note) {
+        return $this['api']->alterApiError('Bildirim bulunamadı', 404);
+    }
+
+    if ($action === '' && $method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'notification' => $this->formatNotification($note),
+        ]);
+    }
+
+    if ($action !== 'read') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($method !== 'PATCH' && $method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $note->read_at = now();
+    $note->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'notification' => $this->formatNotification($note),
+        'message' => 'Bildirim okundu olarak işaretlendi',
+    ]);
+}
+
+function handleFeedback($user, $method)
+{
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if (!class_exists(Feedback::class)) {
+        return $this['api']->alterApiError('Geri bildirim kaydı şu an kullanılamıyor', 503);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $message = trim((string) ($payload['message'] ?? $payload['feedback_text'] ?? ''));
+    if ($message === '') {
+        return $this['api']->alterApiError('Geri bildirim metni gereklidir', 422);
+    }
+
+    $feedback = new Feedback();
+    $feedback->user_id = $user->id;
+    $feedback->message = $message;
+    $feedback->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Geri bildiriminiz için teşekkürler!',
+        'feedback' => [
+            'id' => $feedback->id,
+            'created_at' => optional($feedback->created_at)->toAtomString(),
+        ],
+    ], 201);
+}
+
+function formatNotification($note)
+{
+    return [
+        'id' => $note->id,
+        'type' => $note->type,
+        'title' => $note->title,
+        'body' => $note->body,
+        'link' => $note->link,
+        'read' => (bool) $note->read_at,
+        'read_at' => optional($note->read_at)->toAtomString(),
+        'created_at' => optional($note->created_at)->toAtomString(),
+    ];
+}
+
+function preferenceDefaults()
+{
+    return [
+        'notify_email' => true,
+        'notify_mentions' => true,
+        'notify_task_assignments' => true,
+        'notify_communications' => true,
+        'locale' => 'tr',
+        'theme' => 'system',
+    ];
+}
+
+/**
+ * Tercihler users.data içinde pref_* anahtarlarıyla tutulur; ayrı tablo/migration gerekmez.
+ */
+function readPreferences($user)
+{
+    $preferences = $this->preferenceDefaults();
+    $rows = is_array($user->data) ? $user->data : [];
+
+    foreach ($rows as $row) {
+        if (!is_array($row) || !isset($row['key']) || strpos((string) $row['key'], 'pref_') !== 0) {
+            continue;
+        }
+
+        $name = substr((string) $row['key'], 5);
+        if (!array_key_exists($name, $preferences)) {
+            continue;
+        }
+
+        $preferences[$name] = is_bool($preferences[$name])
+            ? (bool) $row['value']
+            : (string) $row['value'];
+    }
+
+    return $preferences;
+}
+
+function writePreferences($user, array $updates)
+{
+    $rows = is_array($user->data) ? $user->data : [];
+    $kept = [];
+
+    foreach ($rows as $row) {
+        if (is_array($row) && isset($row['key']) && strpos((string) $row['key'], 'pref_') === 0) {
+            if (array_key_exists(substr((string) $row['key'], 5), $updates)) {
+                continue;
+            }
+        }
+
+        $kept[] = $row;
+    }
+
+    foreach ($updates as $name => $value) {
+        $kept[] = [
+            'key' => 'pref_' . $name,
+            'value' => is_bool($value) ? ($value ? '1' : '0') : (string) $value,
+        ];
+    }
+
+    $user->data = $kept;
+    $user->save();
+}
+?>
+==

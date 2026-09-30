@@ -1,0 +1,291 @@
+title = "API Users"
+url = "/api/users/:id?/:action?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\UserManager\Models\User;
+use Livstag\ProjectManager\Models\Member;
+use Illuminate\Support\Facades\Hash;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PATCH, PUT, OPTIONS')) {
+        return $response;
+    }
+
+    $authUser = $this['api']->alterApiAuthenticate();
+    if ($authUser instanceof \Illuminate\Http\JsonResponse) {
+        return $authUser;
+    }
+
+    $method = Request::method();
+    $rawId = trim((string) $this->param('id'));
+    $action = strtolower(trim((string) $this->param('action')));
+
+    // /api/users/invite ve /api/users/password sayısal kimlik değil, adlandırılmış işlem
+    $named = strtolower($rawId);
+
+    if ($named === 'invite') {
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->handleInvite($authUser);
+    }
+
+    if ($named === 'password') {
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->handlePasswordChange($authUser);
+    }
+
+    if ($rawId === '') {
+        if ($method === 'POST') {
+            return $this->handlePasswordChange($authUser);
+        }
+
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->handleCollection($authUser);
+    }
+
+    if (!ctype_digit($rawId)) {
+        return $this['api']->alterApiError('Geçersiz kullanıcı kimliği', 404);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    return $this->handleDetail($authUser, (int) $rawId, $method);
+}
+
+function handleCollection($authUser)
+{
+    if ($projectId = Request::get('project_id')) {
+        if (!$this['api']->alterApiUserCanAccessProject($authUser, $projectId)) {
+            return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+        }
+
+        $accessibleUserIds = Member::query()
+            ->where('project_id', $projectId)
+            ->whereNull('deleted_at')
+            ->pluck('user_id')
+            ->push($authUser->id)
+            ->unique()
+            ->values()
+            ->all();
+        $query = User::whereIn('id', $accessibleUserIds);
+    } else {
+        $query = User::query();
+    }
+
+    $this['api']->alterApiScopeActiveUsers($query);
+
+    $users = $query
+        ->orderBy('first_name')
+        ->orderBy('last_name')
+        ->get()
+        ->map(function ($userItem) {
+            return $this['api']->alterApiFormatUserBasic($userItem);
+        });
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'users' => $users,
+    ]);
+}
+
+function handleDetail($authUser, $targetId, $method)
+{
+    $target = User::find($targetId);
+
+    if (!$target) {
+        return $this['api']->alterApiError('Kullanıcı bulunamadı', 404);
+    }
+
+    if (!$this->userCanViewUser($authUser, $target)) {
+        return $this['api']->alterApiError('Bu kullanıcıya erişim yetkiniz yok', 403);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'user' => $this->presentUser($authUser, $target),
+        ]);
+    }
+
+    if ($method !== 'PATCH' && $method !== 'PUT') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = json_decode(Request::getContent(), true);
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $isSelf = (int) $authUser->id === (int) $target->id;
+    $isOrgAdmin = $this['api']->alterApiUserIsOrgAdmin($authUser);
+
+    if (!$isSelf && !$isOrgAdmin) {
+        return $this['api']->alterApiError('Yalnızca kendi profilinizi güncelleyebilirsiniz', 403);
+    }
+
+    if ($isOrgAdmin && !$isSelf && array_key_exists('is_active', $payload)) {
+        $target->is_active = (int) !empty($payload['is_active']);
+    }
+
+    if ($isSelf) {
+        $allowed = [
+            'first_name', 'last_name', 'title', 'phone', 'extension', 'location',
+            'email_personal', 'birthday', 'employment_at', 'blood_type',
+            'home_address', 'emergency_contact_name', 'emergency_contact_phone',
+            'tckn', 'relation',
+        ];
+    } else {
+        $allowed = ['first_name', 'last_name', 'title', 'phone', 'extension', 'location', 'is_active'];
+    }
+
+    foreach ($allowed as $field) {
+        if (array_key_exists($field, $payload)) {
+            $target->{$field} = $payload[$field];
+        }
+    }
+
+    $target->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'user' => $this['api']->alterApiUserOnboardingResponse($target->fresh()),
+        'message' => 'Profil güncellendi',
+    ]);
+}
+
+function handleInvite($authUser)
+{
+    if (!$this['api']->alterApiUserIsOrgAdmin($authUser)) {
+        return $this['api']->alterApiError('Bu işlem için yönetici yetkisi gereklidir', 403);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $email = trim((string) ($payload['email'] ?? ''));
+    $password = (string) ($payload['password'] ?? '');
+    $passwordConfirmation = (string) ($payload['password_confirmation'] ?? $password);
+
+    if ($email === '' || $password === '') {
+        return $this['api']->alterApiError('email ve password gereklidir', 422);
+    }
+
+    if (strlen($password) < 8) {
+        return $this['api']->alterApiError('Şifre en az 8 karakter olmalıdır', 422);
+    }
+
+    if ($password !== $passwordConfirmation) {
+        return $this['api']->alterApiError('Şifre ve tekrarı eşleşmiyor', 422);
+    }
+
+    if (User::where('email', $email)->exists()) {
+        return $this['api']->alterApiError('Bu e-posta zaten kayıtlı', 422);
+    }
+
+    $user = new User();
+    $user->email = $email;
+    $user->first_name = trim((string) ($payload['first_name'] ?? ''));
+    $user->last_name = trim((string) ($payload['last_name'] ?? ''));
+    $user->password = $password;
+    $user->password_confirmation = $passwordConfirmation;
+    $user->is_active = 1;
+    $user->onboarded = 0;
+    $user->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'user' => $this['api']->alterApiSanitizeUser($user),
+        'message' => 'Kullanıcı oluşturuldu',
+    ], 201);
+}
+
+function handlePasswordChange($authUser)
+{
+    $payload = json_decode(Request::getContent(), true);
+
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $targetUserId = $payload['user_id'] ?? $authUser->id;
+    $currentPassword = $payload['current_password'] ?? null;
+    $newPassword = $payload['password'] ?? null;
+    $passwordConfirmation = $payload['password_confirmation'] ?? null;
+
+    if (!$targetUserId || !$currentPassword || !$newPassword || !$passwordConfirmation) {
+        return $this['api']->alterApiError('user_id, current_password, password ve password_confirmation alanları gereklidir', 422);
+    }
+
+    if ((int) $targetUserId !== (int) $authUser->id) {
+        return $this['api']->alterApiError('Yalnızca kendi şifrenizi güncelleyebilirsiniz', 403);
+    }
+
+    if (!Hash::check($currentPassword, $authUser->password)) {
+        return $this['api']->alterApiError('Mevcut şifre yanlış', 403);
+    }
+
+    if (strlen($newPassword) < 8) {
+        return $this['api']->alterApiError('Yeni şifre en az 8 karakter olmalıdır', 422);
+    }
+
+    if ($newPassword !== $passwordConfirmation) {
+        return $this['api']->alterApiError('Yeni şifre ve tekrarı eşleşmiyor', 422);
+    }
+
+    $authUser->password = $newPassword;
+    $authUser->password_confirmation = $passwordConfirmation;
+    $authUser->save();
+
+    return $this['api']->alterApiJson(['success' => true, 'message' => 'Şifre başarıyla güncellendi']);
+}
+
+function presentUser($viewer, $target)
+{
+    $isSelf = (int) $viewer->id === (int) $target->id;
+    $full = $isSelf || $this['api']->alterApiUserInManagementGroup($viewer);
+    $canInventory = $isSelf || $this['api']->alterApiUserCanViewInventories($viewer);
+
+    if ($full) {
+        $payload = $this['api']->alterApiUserOnboardingResponse($target);
+    } else {
+        $payload = $this['api']->alterApiFormatUserBasic($target);
+    }
+
+    if ($canInventory) {
+        $payload['inventories'] = $this['api']->alterApiUserInventories($target);
+    } else {
+        unset($payload['inventories']);
+    }
+
+    $payload['can_view_details'] = $full;
+    $payload['can_view_inventory'] = $canInventory;
+
+    return $payload;
+}
+
+function userCanViewUser($authUser, $target)
+{
+    if ((int) $authUser->id === (int) $target->id) {
+        return true;
+    }
+
+    $active = $target->is_active;
+    if ($active === null || (int) $active === 1) {
+        return true;
+    }
+
+    return $this['api']->alterApiUserIsOrgAdmin($authUser);
+}
+?>
+==

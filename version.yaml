@@ -1,0 +1,5 @@
+1.0.0: Initial API-only release for October CMS 1.x
+2.0.0: Legacy UI removed; JSON API endpoints only
+3.0.0: API helpers moved to layouts/api.htm (OC1 layout pattern)
+3.1.1: Add comments_count to tasks and format nested tasklists
+3.1.0: Contract cleanup — org admin, calendar, communications read-only, docs match code

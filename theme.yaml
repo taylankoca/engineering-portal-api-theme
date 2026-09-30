@@ -1,0 +1,8 @@
+name: 'Engineering Portal API Theme'
+description: 'October CMS 1.x API theme for engineering-portal-api.livstag.com'
+author: Livstag
+homepage: 'https://engineering-portal-api.livstag.com'
+code: engineering-portal-api-theme
+authorCode: Livstag
+parent: ''
+database: '0'

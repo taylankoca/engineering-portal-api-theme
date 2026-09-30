@@ -1,0 +1,356 @@
+title = "API Vehicles"
+url = "/api/vehicles/:resource?/:id?/:action?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\VehicleManager\Models\Vehicle;
+use Livstag\VehicleManager\Models\Reservation;
+use Carbon\Carbon;
+
+/**
+ * /api/vehicles                         → filo
+ * /api/vehicles/:id                     → araç detayı (sayısal)
+ * /api/vehicles/reservations            → rezervasyon listesi / oluştur
+ * /api/vehicles/reservations/:id        → detay / güncelle
+ * /api/vehicles/reservations/:id/cancel → iptal
+ * /api/vehicles/calendar                → araç bazlı takvim olayları
+ */
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PATCH, PUT, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    if (!$this['api']->alterApiUserHasManagementPermission($user)) {
+        return $this['api']->alterApiError('Bu işlem için yönetim izni gereklidir', 403);
+    }
+
+    if (!class_exists(Vehicle::class) || !class_exists(Reservation::class)) {
+        return $this['api']->alterApiError('Araç eklentisi yüklü değil', 503);
+    }
+
+    $method = Request::method();
+    $resource = trim((string) $this->param('resource'));
+    $id = trim((string) $this->param('id'));
+    $action = strtolower(trim((string) $this->param('action')));
+
+    if ($resource === '') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'vehicles' => $this->listVehicles(),
+        ]);
+    }
+
+    if (ctype_digit($resource)) {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $vehicle = Vehicle::with(['reservations' => function ($q) {
+            $q->orderByDesc('end_at');
+        }])->find((int) $resource);
+
+        if (!$vehicle) {
+            return $this['api']->alterApiError('Araç bulunamadı', 404);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'vehicle' => $this->formatVehicle($vehicle),
+        ]);
+    }
+
+    $resource = strtolower($resource);
+
+    if ($resource === 'calendar') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'vehicles' => $this->listVehicles(),
+            'events' => $this->calendarEvents(),
+        ]);
+    }
+
+    if ($resource === 'reservations') {
+        return $this->handleReservations($user, $method, $id, $action);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+}
+
+function listVehicles()
+{
+    return Vehicle::with(['reservations' => function ($q) {
+        $q->where('status', '!=', 'cancelled')->orderByDesc('end_at');
+    }])->orderBy('title')->get()->map(function ($vehicle) {
+        return $this->formatVehicle($vehicle);
+    })->values();
+}
+
+function formatVehicle($vehicle)
+{
+    $lastDropoff = null;
+    $lastCompleted = $vehicle->reservations
+        ? $vehicle->reservations->first(function ($r) {
+            return $r->status === 'completed' || ($r->end_at && Carbon::parse($r->end_at)->isPast());
+        })
+        : null;
+
+    if ($lastCompleted) {
+        $lastDropoff = $lastCompleted->dropoff_location;
+    }
+
+    return $this['api']->alterApiFormatVehicle($vehicle, $lastDropoff);
+}
+
+function calendarEvents()
+{
+    $reservations = Reservation::with(['vehicle', 'user'])
+        ->where('status', '!=', 'cancelled')
+        ->orderBy('start_at')
+        ->get();
+
+    return $reservations->map(function ($reservation) {
+        $status = $this['api']->alterApiReservationComputedStatus($reservation);
+        $row = $this['api']->alterApiFormatReservation($reservation, $status);
+        $row['resource_id'] = $reservation->vehicle_id;
+        $row['start'] = optional($reservation->start_at)->toAtomString();
+        $row['end'] = optional($reservation->end_at)->toAtomString();
+        $row['title'] = trim(
+            ($reservation->vehicle ? $reservation->vehicle->plate : '')
+            . ' — '
+            . $this['api']->alterApiUserDisplayName($reservation->user)
+        );
+
+        return $row;
+    })->values();
+}
+
+function handleReservations($user, $method, $id, $action)
+{
+    if ($id === '') {
+        if ($method === 'GET') {
+            $query = Reservation::with(['vehicle', 'user', 'cancelled_by_user'])->orderByDesc('start_at');
+
+            if ($vehicleId = Request::get('vehicle_id')) {
+                $query->where('vehicle_id', (int) $vehicleId);
+            }
+
+            $mine = filter_var(Request::get('mine'), FILTER_VALIDATE_BOOL);
+            if ($mine) {
+                $query->where('user_id', $user->id);
+            }
+
+            $reservations = $query->get()->map(function ($reservation) {
+                $status = $this['api']->alterApiReservationComputedStatus($reservation);
+
+                return $this['api']->alterApiFormatReservation($reservation, $status);
+            })->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'reservations' => $reservations,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->createReservation($user);
+    }
+
+    if (!ctype_digit($id)) {
+        return $this['api']->alterApiError('Geçersiz rezervasyon kimliği', 404);
+    }
+
+    $reservation = Reservation::with(['vehicle', 'user', 'cancelled_by_user'])->find((int) $id);
+    if (!$reservation) {
+        return $this['api']->alterApiError('Rezervasyon bulunamadı', 404);
+    }
+
+    if ($action === 'cancel') {
+        if ($method !== 'POST' && $method !== 'PATCH') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->cancelReservation($user, $reservation);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($method === 'GET') {
+        $status = $this['api']->alterApiReservationComputedStatus($reservation);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'reservation' => $this['api']->alterApiFormatReservation($reservation, $status),
+        ]);
+    }
+
+    if ($method === 'PATCH' || $method === 'PUT') {
+        return $this->updateReservation($user, $reservation);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function createReservation($user)
+{
+    $payload = $this['api']->alterApiParsePayload();
+    $vehicleId = (int) ($payload['vehicle_id'] ?? 0);
+    $start = $payload['start_at'] ?? $payload['start'] ?? null;
+    $end = $payload['end_at'] ?? $payload['end'] ?? null;
+
+    if (!$vehicleId || !$start || !$end) {
+        return $this['api']->alterApiError('vehicle_id, start_at ve end_at gereklidir', 422);
+    }
+
+    $vehicle = Vehicle::find($vehicleId);
+    if (!$vehicle) {
+        return $this['api']->alterApiError('Araç bulunamadı', 422);
+    }
+
+    try {
+        $startAt = Carbon::parse($start);
+        $endAt = Carbon::parse($end);
+    } catch (\Exception $e) {
+        return $this['api']->alterApiError('Geçersiz tarih', 422);
+    }
+
+    if ($endAt->lte($startAt)) {
+        return $this['api']->alterApiError('Bitiş, başlangıçtan sonra olmalıdır', 422);
+    }
+
+    if ($this->hasOverlap($vehicleId, $startAt, $endAt, null)) {
+        return $this['api']->alterApiError('Bu aralıkta araç zaten rezerve', 409);
+    }
+
+    $reservation = new Reservation();
+    $reservation->vehicle_id = $vehicleId;
+    $reservation->user_id = $user->id;
+    $reservation->start_at = $startAt;
+    $reservation->end_at = $endAt;
+    $reservation->status = 'upcoming';
+    $reservation->dropoff_location = $payload['dropoff_location'] ?? null;
+    $reservation->save();
+    $reservation->load(['vehicle', 'user']);
+
+    $status = $this['api']->alterApiReservationComputedStatus($reservation);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'reservation' => $this['api']->alterApiFormatReservation($reservation, $status),
+        'message' => 'Rezervasyon oluşturuldu',
+    ], 201);
+}
+
+function updateReservation($user, $reservation)
+{
+    $isOwner = (int) $reservation->user_id === (int) $user->id;
+    $isAdmin = $this['api']->alterApiUserIsManagement($user) || $this['api']->alterApiUserIsOrgAdmin($user);
+    if (!$isOwner && !$isAdmin) {
+        return $this['api']->alterApiError('Bu rezervasyonu düzenleme yetkiniz yok', 403);
+    }
+
+    if ($reservation->status === 'cancelled') {
+        return $this['api']->alterApiError('İptal edilmiş rezervasyon düzenlenemez', 409);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+
+    $startAt = $reservation->start_at ? Carbon::parse($reservation->start_at) : Carbon::now();
+    $endAt = $reservation->end_at ? Carbon::parse($reservation->end_at) : $startAt->copy()->addHour();
+
+    if (!empty($payload['start_at'] ?? $payload['start'] ?? null)) {
+        $startAt = Carbon::parse($payload['start_at'] ?? $payload['start']);
+    }
+    if (!empty($payload['end_at'] ?? $payload['end'] ?? null)) {
+        $endAt = Carbon::parse($payload['end_at'] ?? $payload['end']);
+    }
+
+    if ($endAt->lte($startAt)) {
+        return $this['api']->alterApiError('Bitiş, başlangıçtan sonra olmalıdır', 422);
+    }
+
+    if ($this->hasOverlap((int) $reservation->vehicle_id, $startAt, $endAt, (int) $reservation->id)) {
+        return $this['api']->alterApiError('Bu aralıkta araç zaten rezerve', 409);
+    }
+
+    $reservation->start_at = $startAt;
+    $reservation->end_at = $endAt;
+    if (array_key_exists('dropoff_location', $payload)) {
+        $reservation->dropoff_location = $payload['dropoff_location'];
+    }
+    $reservation->save();
+    $reservation->load(['vehicle', 'user', 'cancelled_by_user']);
+
+    $status = $this['api']->alterApiReservationComputedStatus($reservation);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'reservation' => $this['api']->alterApiFormatReservation($reservation, $status),
+        'message' => 'Rezervasyon güncellendi',
+    ]);
+}
+
+function cancelReservation($user, $reservation)
+{
+    $isOwner = (int) $reservation->user_id === (int) $user->id;
+    $isAdmin = $this['api']->alterApiUserIsManagement($user) || $this['api']->alterApiUserIsOrgAdmin($user);
+    if (!$isOwner && !$isAdmin) {
+        return $this['api']->alterApiError('Bu rezervasyonu iptal etme yetkiniz yok', 403);
+    }
+
+    if ($reservation->status === 'cancelled') {
+        return $this['api']->alterApiError('Rezervasyon zaten iptal', 409);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $reservation->status = 'cancelled';
+    $reservation->cancel_reason = $payload['cancel_reason'] ?? $payload['reason'] ?? null;
+    $reservation->cancelled_by = $user->id;
+    $reservation->cancelled_at = now();
+    $reservation->save();
+    $reservation->load(['vehicle', 'user', 'cancelled_by_user']);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'reservation' => $this['api']->alterApiFormatReservation($reservation, 'cancelled'),
+        'message' => 'Rezervasyon iptal edildi',
+    ]);
+}
+
+function hasOverlap($vehicleId, $startAt, $endAt, $exceptId)
+{
+    $query = Reservation::where('vehicle_id', $vehicleId)
+        ->where('status', '!=', 'cancelled')
+        ->where(function ($inner) {
+            $inner->whereNull('end_at')->orWhere('end_at', '>', Carbon::now());
+        })
+        ->where('start_at', '<', $endAt)
+        ->where('end_at', '>', $startAt);
+
+    if ($exceptId) {
+        $query->where('id', '!=', $exceptId);
+    }
+
+    return $query->exists();
+}
+?>
+==

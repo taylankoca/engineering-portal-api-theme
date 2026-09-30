@@ -1,0 +1,319 @@
+title = "API Auth"
+url = "/api/auth/:action?/:sub?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\UserManager\Models\User;
+use Illuminate\Support\Facades\Hash;
+
+function onStart()
+{
+    $action = strtolower(trim((string) $this->param('action')));
+    $sub = strtolower(trim((string) $this->param('sub')));
+
+    if ($action === '') {
+        $action = 'session';
+    }
+
+    $allowedMethods = [
+        'session' => 'GET, OPTIONS',
+        'access' => 'GET, OPTIONS',
+        'login' => 'POST, OPTIONS',
+        'refresh' => 'POST, OPTIONS',
+        'onboarding' => $sub === 'skip' ? 'POST, OPTIONS' : 'GET, POST, OPTIONS',
+    ];
+
+    if (!isset($allowedMethods[$action])) {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($action !== 'onboarding' && $sub !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action . '/' . $sub, 404);
+    }
+
+    if ($action === 'onboarding' && $sub !== '' && $sub !== 'skip') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: onboarding/' . $sub, 404);
+    }
+
+    if ($response = $this['api']->alterApiPreflight($allowedMethods[$action])) {
+        return $response;
+    }
+
+    if (strpos($allowedMethods[$action], Request::method()) === false) {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if ($action === 'login') {
+        return $this->handleLogin();
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    if ($action === 'refresh') {
+        return $this['api']->alterApiLoginResponse($user);
+    }
+
+    if ($action === 'access') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'vehicles' => $this['api']->alterApiUserHasManagementPermission($user),
+            'correspondence' => $this['api']->alterApiUserSeesAllProjects($user),
+            'records' => $this['api']->alterApiUserCanMaintainRecords($user),
+        ]);
+    }
+
+    if ($action === 'session') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'user' => $this['api']->alterApiUserOnboardingResponse($user),
+            'onboarded' => (bool) $user->onboarded,
+            'onboarding_step' => (int) ($user->onboarding_step ?: 1),
+            'total_steps' => count($this['api']->alterApiOnboardingSteps()),
+        ]);
+    }
+
+    return $this->handleOnboarding($user, $sub === 'skip');
+}
+
+function handleLogin()
+{
+    $payload = json_decode(file_get_contents('php://input'), true) ?: post();
+    $email = trim($payload['email'] ?? '');
+    $password = $payload['password'] ?? '';
+
+    if (!$email || !$password) {
+        return $this['api']->alterApiError('Email ve password gerekli', 422);
+    }
+
+    $user = User::where(function ($query) use ($email) {
+        $query->where('email', $email)
+            ->orWhere('email_personal', $email);
+    })->first();
+
+    if (!$user || !Hash::check($password, $user->password)) {
+        return $this['api']->alterApiError('Geçersiz kimlik bilgileri', 401);
+    }
+
+    $user->last_signedin_at = now();
+    $user->save();
+
+    return $this['api']->alterApiLoginResponse($user);
+}
+
+function handleOnboarding($user, $forceSkip = false)
+{
+    if (Request::method() === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'user' => $this['api']->alterApiUserOnboardingResponse($user),
+            'onboarded' => (bool) $user->onboarded,
+            'onboarding_step' => (int) ($user->onboarding_step ?: 1),
+            'total_steps' => count($this['api']->alterApiOnboardingSteps()),
+            'steps' => array_values($this['api']->alterApiOnboardingSteps()),
+        ]);
+    }
+
+    try {
+        $input = [];
+        $contentType = Request::header('Content-Type', '');
+
+        if (strpos($contentType, 'multipart/form-data') !== false || strpos($contentType, 'application/x-www-form-urlencoded') !== false) {
+            $input = Input::all();
+        } else {
+            $payload = json_decode(file_get_contents('php://input'), true);
+            $input = $payload ?: Input::all();
+        }
+
+        // Atla: zorunlu alanlar olmadan onboarded = 1
+        $skipRequested = $forceSkip
+            || !empty($input['skip'])
+            || (($input['action'] ?? '') === 'skip')
+            || (isset($input['step']) && (string) $input['step'] === 'skip');
+
+        if ($skipRequested) {
+            $totalSteps = count($this['api']->alterApiOnboardingSteps());
+            $user->onboarded = 1;
+            $user->onboarding_step = $totalSteps;
+            $user->save();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'message' => 'Onboarding atlandı',
+                'user' => $this['api']->alterApiUserOnboardingResponse($user->fresh()),
+                'onboarded' => true,
+                'onboarding_step' => $totalSteps,
+                'total_steps' => $totalSteps,
+                'steps' => array_values($this['api']->alterApiOnboardingSteps()),
+            ]);
+        }
+
+        $imageTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
+        $docTypes = [
+            'application/pdf',
+            'application/msword',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ];
+
+        $uploads = [
+            'photo' => ['types' => $imageTypes, 'label' => 'Profil fotoğrafı sadece JPEG, PNG, GIF veya WebP formatında olabilir'],
+            'cv' => ['types' => $docTypes, 'label' => 'CV sadece PDF veya Word formatında olabilir'],
+            'chamber_registration_document' => ['types' => array_merge($docTypes, $imageTypes), 'label' => 'Oda kayıt belgesi sadece PDF, Word veya görsel formatında olabilir'],
+            'diploma_document' => ['types' => array_merge($docTypes, $imageTypes), 'label' => 'Diploma belgesi sadece PDF, Word veya görsel formatında olabilir'],
+            'notarized_signature_statement' => ['types' => array_merge($docTypes, $imageTypes), 'label' => 'Noter onaylı imza beyannamesi sadece PDF, Word veya görsel formatında olabilir'],
+            'work_experience_proof_documents' => ['types' => array_merge($docTypes, $imageTypes), 'label' => 'İş deneyimi belgeleri sadece PDF, Word veya görsel formatında olabilir'],
+        ];
+
+        foreach ($uploads as $field => $rules) {
+            if (!Input::hasFile($field)) {
+                continue;
+            }
+
+            $file = Input::file($field);
+            if (!in_array($file->getMimeType(), $rules['types'])) {
+                return $this['api']->alterApiError($rules['label'], 422);
+            }
+
+            $user->{$field} = $file;
+        }
+
+        // Doğum tarihi (Ay ve Gün görünür, yıl görünmez - sadece kayıt için tam tarih alınır)
+        $dateFields = [
+            'birthday' => 'Doğum tarihi formatı geçersiz',
+            'employment_at' => 'Şirkete giriş tarihi formatı geçersiz',
+        ];
+
+        foreach ($dateFields as $field => $message) {
+            if (!isset($input[$field])) {
+                continue;
+            }
+
+            $value = trim($input[$field]);
+            if ($value === '') {
+                continue;
+            }
+
+            try {
+                $user->{$field} = (new \DateTime($value))->format('Y-m-d');
+            } catch (\Exception $e) {
+                return $this['api']->alterApiError($message, 422);
+            }
+        }
+
+        $textFields = [
+            'blood_type',
+            'home_address',
+            'emergency_contact_name',
+            'emergency_contact_phone',
+            'title',
+            'phone',
+            'location',
+            'tckn',
+        ];
+
+        if (array_key_exists('extension', $input)) {
+            $extension = trim((string) $input['extension']);
+            $user->extension = $extension !== '' ? $extension : null;
+        }
+
+        foreach ($textFields as $field) {
+            if (!isset($input[$field])) {
+                continue;
+            }
+
+            $value = trim($input[$field]);
+            if ($value !== '') {
+                $user->{$field} = $value;
+            }
+        }
+
+        // Şifre belirleme
+        if (!empty($input['password'])) {
+            $password = $input['password'];
+            $passwordConfirmation = $input['password_confirmation'] ?? null;
+
+            if (strlen($password) < 8) {
+                return $this['api']->alterApiError('Şifre en az 8 karakter olmalıdır', 422);
+            }
+
+            if ($passwordConfirmation && $password !== $passwordConfirmation) {
+                return $this['api']->alterApiError('Şifre ve şifre tekrarı eşleşmiyor', 422);
+            }
+
+            $user->password = $password;
+            if ($passwordConfirmation) {
+                $user->password_confirmation = $passwordConfirmation;
+            }
+        }
+
+        $createdInventories = [];
+        if (isset($input['assets'])) {
+            $createdInventories = $this['api']->alterApiProcessOnboardingInventory($user, $input);
+        }
+
+        if (isset($input['step'])) {
+            $step = (int) $input['step'];
+            $totalSteps = count($this['api']->alterApiOnboardingSteps());
+
+            if ($step < 1 || $step > $totalSteps) {
+                return $this['api']->alterApiError('step 1 ile ' . $totalSteps . ' arasında olmalıdır', 422);
+            }
+
+            $currentStep = (int) ($user->onboarding_step ?: 1);
+            if ($step > $currentStep) {
+                $user->onboarding_step = $step;
+            } elseif (
+                $step === $currentStep
+                && $step < $totalSteps
+                && $this['api']->alterApiOnboardingStepHasCompletionData($input, $step)
+            ) {
+                $user->onboarding_step = min($step + 1, $totalSteps);
+            }
+        }
+
+        $user->save();
+        $user->refresh();
+
+        $status = $this['api']->alterApiOnboardingStatus($user);
+        $allFieldsFilled = $status['complete'];
+        $totalSteps = count($this['api']->alterApiOnboardingSteps());
+        $submittedStep = isset($input['step']) ? (int) $input['step'] : 0;
+
+        // Onboarding yalnızca son adım (Tamamla) gönderildiğinde tamamlansın
+        if ($allFieldsFilled && $user->onboarded != 1 && $submittedStep >= $totalSteps) {
+            $user->onboarded = 1;
+            $user->onboarding_step = $totalSteps;
+            $user->save();
+        }
+
+        $response = [
+            'success' => true,
+            'message' => 'Onboarding bilgileri başarıyla güncellendi',
+            'user' => $this['api']->alterApiUserOnboardingResponse($user),
+            'onboarded' => (bool) $user->onboarded,
+            'onboarding_step' => (int) ($user->onboarding_step ?: 1),
+            'total_steps' => $totalSteps,
+            'steps' => array_values($this['api']->alterApiOnboardingSteps()),
+        ];
+
+        if (!$allFieldsFilled && $submittedStep >= $totalSteps) {
+            $response['message'] = 'Bazı alanlar eksik. Lütfen tüm zorunlu alanları doldurun.';
+            $response['missing_fields'] = $this['api']->alterApiOnboardingMissingFieldsAll($user);
+            $response['onboarded'] = false;
+        }
+
+        if (!empty($createdInventories)) {
+            $response['inventories_created'] = $createdInventories;
+            $response['message'] = count($createdInventories) . ' demirbaş kaydedildi';
+        }
+
+        return $this['api']->alterApiJson($response, 200);
+    } catch (\Exception $e) {
+        return $this['api']->alterApiError('Onboarding güncelleme hatası: ' . $e->getMessage(), 500);
+    }
+}
+?>
+==

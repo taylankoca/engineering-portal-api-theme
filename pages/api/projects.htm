@@ -1,0 +1,2753 @@
+title = "API Projects"
+url = "/api/projects/:id?/:resource?/:resource_id?/:action?/:extra?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\ProjectManager\Models\Comment;
+use Livstag\ProjectManager\Models\Communication;
+use Livstag\ProjectManager\Models\File as ProjectFile;
+use Livstag\ProjectManager\Models\History;
+use Livstag\ProjectManager\Models\Log;
+use Livstag\ProjectManager\Models\Member;
+use Livstag\ProjectManager\Models\Project;
+use Livstag\ProjectManager\Models\ProjectSubcontractor;
+use Livstag\ProjectManager\Models\Task;
+use Livstag\ProjectManager\Models\TaskComment;
+use Livstag\ProjectManager\Models\Tasklist;
+use Livstag\UserManager\Models\Subcontractor;
+use Livstag\UserManager\Models\User;
+use Illuminate\Support\Str;
+use Carbon\Carbon;
+
+/**
+ * Single entry point for the whole /api/projects surface.
+ *
+ * October routes every depth here because all four parameters are trailing
+ * and optional:
+ *
+ *   /api/projects                                   → collection
+ *   /api/projects/:id                               → project
+ *   /api/projects/:id/:resource                     → sub-collection
+ *   /api/projects/:id/:resource/:resource_id        → sub-resource
+ *   /api/projects/:id/:resource/:resource_id/:action → sub-resource action
+ *
+ * A non-numeric first segment is a cross-project rollup over every project
+ * the caller can see, so the same file serves both scopes:
+ *
+ *   /api/projects/files                             → all visible files
+ *   /api/projects/files/:file_id/versions           → file sub-resource
+ *   /api/projects/tasks/:task_id/comments           → task sub-resource
+ */
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PUT, PATCH, DELETE, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $this['api']->alterApiSetTaskViewer($user);
+
+    $method = Request::method();
+    $rawId = (string) $this->param('id');
+
+    if ($rawId === '') {
+        return $this->handleCollection($user, $method);
+    }
+
+    if (!ctype_digit($rawId)) {
+        return $this->handleGlobalResource($user, strtolower(trim($rawId)), $method);
+    }
+
+    $projectId = (int) $rawId;
+    $resource = strtolower(trim((string) $this->param('resource')));
+    $resourceId = (string) $this->param('resource_id');
+    $action = strtolower(trim((string) $this->param('action')));
+
+    if ($resource === '') {
+        return $this->handleProject($user, $projectId, $method);
+    }
+
+    // Every sub-resource requires membership; project-admin checks are per handler.
+    if (!Project::find($projectId)) {
+        return $this['api']->alterApiError('Proje bulunamadı', 404);
+    }
+    if (!$this['api']->alterApiUserCanAccessProject($user, $projectId)) {
+        return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+    }
+
+    switch ($resource) {
+        case 'comments':
+            return $this->handleComments($user, $projectId, $method, $resourceId);
+
+        case 'members':
+            return $this->handleMembers($user, $projectId, $method, $resourceId);
+
+        case 'files':
+            return $this->handleFiles($user, $projectId, $method, $resourceId, $action);
+
+        case 'worklogs':
+            return $this->handleWorklogs($user, $projectId, $method, $resourceId);
+
+        case 'history':
+            return $this->handleHistory($user, $projectId, $method, $resourceId);
+
+        case 'subcontractors':
+            return $this->handleSubcontractors(
+                $user,
+                $projectId,
+                $method,
+                $resourceId,
+                $action,
+                (string) $this->param('extra')
+            );
+
+        case 'communications':
+            return $this->handleCommunications($user, $projectId, $method, $resourceId);
+
+        case 'tasklists':
+            return $this->handleTasklists($user, $projectId, $method, $resourceId);
+
+        case 'tasks':
+            return $this->handleTasks($user, $projectId, $method, $resourceId, $action);
+
+        case 'work-plan':
+            return $this->handleWorkPlan($user, $projectId, $method);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+}
+
+/**
+ * Rejects the request unless the caller is an admin of this project.
+ */
+function requireProjectAdmin($user, $projectId)
+{
+    if (!$this['api']->alterApiUserIsProjectAdmin($user, $projectId)) {
+        return $this['api']->alterApiError('Bu işlem için proje yöneticisi olmalısınız', 403);
+    }
+
+    return null;
+}
+
+function jsonBody()
+{
+    $payload = json_decode(Request::getContent(), true);
+
+    return is_array($payload) ? $payload : null;
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects
+// ---------------------------------------------------------------------------
+
+function handleCollection($user, $method)
+{
+    if ($method === 'POST') {
+        $payload = $this->jsonBody();
+        if ($payload === null) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        $name = trim((string) ($payload['name'] ?? ''));
+        if ($name === '') {
+            return $this['api']->alterApiError('name alanı gereklidir', 422);
+        }
+
+        $project = new Project();
+        $project->name = $name;
+        $project->slug = $payload['slug'] ?? Str::slug($name);
+        $project->short_name = $payload['short_name'] ?? null;
+        $project->short_name_slug = $payload['short_name_slug'] ?? ($project->short_name ? Str::slug($project->short_name) : null);
+        $project->description = $payload['description'] ?? null;
+        $project->status = $payload['status'] ?? 'ongoing';
+        $project->type = $payload['type'] ?? null;
+        $project->alter_project_no = $payload['alter_project_no'] ?? $payload['alter_no'] ?? null;
+        $project->employer = $payload['employer'] ?? $payload['client'] ?? null;
+        $project->start_date = $payload['start_date'] ?? null;
+        $project->end_date = $payload['end_date'] ?? null;
+        $project->location = $payload['location'] ?? null;
+        $project->country = $payload['country'] ?? null;
+        if (!empty($payload['data']) && is_array($payload['data'])) {
+            $project->data = $payload['data'];
+        }
+        $project->save();
+
+        $member = new Member();
+        $member->project_id = $project->id;
+        $member->user_id = $user->id;
+        $member->role = 'admin';
+        $member->save();
+
+        $this['api']->alterApiRecordProjectHistory($project->id, $user, 'projeyi oluşturdu');
+
+        // List/create responses stay lean; detail endpoint loads nested relations.
+        $project->load(['members.user']);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'project' => $this['api']->alterApiFormatProject($project),
+            'message' => 'Proje oluşturuldu',
+        ], 201);
+    }
+
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $requestedProjectId = Request::get('id');
+    $projectIds = $this['api']->alterApiUserProjectIds($user);
+
+    if (empty($projectIds)) {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'projects' => [],
+        ]);
+    }
+
+    $includes = array_filter(array_map('trim', explode(',', (string) Request::get('include', ''))));
+    $includeCommunications = in_array('communications', $includes, true);
+
+    // Keep the collection payload light. Nested comments/worklogs/history/subcontractors
+    // belong on GET /api/projects/:id (and their dedicated endpoints). Over-eager loading
+    // here 500s the list when a relation/plugin revision is missing on the API host.
+    $with = [
+        'members.user',
+    ];
+
+    if ($includeCommunications) {
+        $with[] = 'communications.file';
+        $with[] = 'communications.attachments';
+    }
+
+    $query = Project::with($with)->whereIn('id', $projectIds);
+
+    if ($requestedProjectId) {
+        $requestedId = (int) $requestedProjectId;
+        if (!$this['api']->alterApiUserCanAccessProject($user, $requestedId)) {
+            return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+        }
+        $query->where('id', $requestedId);
+    }
+
+    $projects = $query->get()->map(function ($project) use ($includeCommunications, $user) {
+        $canViewCommunications = $this['api']->alterApiUserCanAccessProject($user, $project->id);
+        $includeForProject = $includeCommunications && $canViewCommunications;
+        $data = $this['api']->alterApiFormatProject($project, $includeForProject, $user);
+
+        if ($includeCommunications && !$canViewCommunications) {
+            $data['communications'] = [];
+        }
+
+        return $data;
+    })->values();
+
+    if ($requestedProjectId && $projects->isEmpty()) {
+        return $this['api']->alterApiError('Proje bulunamadı', 404);
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'projects' => $projects,
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id
+// ---------------------------------------------------------------------------
+
+function handleProject($user, $projectId, $method)
+{
+    $with = [
+        'members.user',
+        'tasklists.tasks.user',
+        'comments.user',
+        'files.file',
+        'worklogs.user',
+        'history.user',
+        'tasks.user',
+    ];
+
+    // Mentions / subcontractors need newer plugin models; skip if not deployed yet.
+    if (class_exists(\Livstag\ProjectManager\Models\Mention::class)) {
+        $with[] = 'comments.mentions.user';
+    }
+    if (class_exists(\Livstag\ProjectManager\Models\ProjectSubcontractor::class)) {
+        $with[] = 'projectSubcontractors.subcontractor';
+    }
+
+    $project = Project::with($with)->find($projectId);
+
+    if (!$project) {
+        return $this['api']->alterApiError('Proje bulunamadı', 404);
+    }
+
+    if (!$this['api']->alterApiUserCanAccessProject($user, $project->id)) {
+        return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+    }
+
+    if ($method === 'GET') {
+        $includes = array_filter(array_map('trim', explode(',', (string) Request::get('include', ''))));
+        $includeCommunications = in_array('communications', $includes, true);
+
+        if ($includeCommunications) {
+            $project->load(['communications.file', 'communications.attachments']);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'project' => $this['api']->alterApiFormatProject($project, $includeCommunications, $user),
+        ]);
+    }
+
+    if ($response = $this->requireProjectAdmin($user, $project->id)) {
+        return $response;
+    }
+
+    if ($method === 'PUT' || $method === 'PATCH') {
+        $payload = $this->jsonBody();
+        if ($payload === null) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        if (array_key_exists('client', $payload) && !array_key_exists('employer', $payload)) {
+            $payload['employer'] = $payload['client'];
+        }
+        if (array_key_exists('alter_no', $payload) && !array_key_exists('alter_project_no', $payload)) {
+            $payload['alter_project_no'] = $payload['alter_no'];
+        }
+
+        $before = $this['api']->alterApiProjectFieldSnapshot($project);
+
+        $allowed = [
+            'name', 'slug', 'short_name', 'description', 'status', 'type',
+            'alter_project_no', 'employer', 'start_date', 'end_date',
+            'location', 'country',
+        ];
+
+        foreach ($allowed as $field) {
+            if (array_key_exists($field, $payload)) {
+                $project->{$field} = $payload[$field];
+            }
+        }
+
+        if (empty($project->slug) && !empty($project->name)) {
+            $project->slug = Str::slug($project->name);
+        }
+
+        if (array_key_exists('data', $payload) && is_array($payload['data'])) {
+            $project->data = array_merge((array) $project->data, $payload['data']);
+        }
+
+        $project->save();
+        $this['api']->alterApiRecordProjectFieldChanges($project->id, $user, $before, $project);
+
+        $fresh = $project->fresh(array_values(array_filter([
+            'members.user',
+            'tasklists.tasks.user',
+            'files.file',
+            'tasks.user',
+            class_exists(\Livstag\ProjectManager\Models\ProjectSubcontractor::class)
+                ? 'projectSubcontractors.subcontractor'
+                : null,
+        ])));
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'project' => $this['api']->alterApiFormatProject($fresh, false, $user),
+            'message' => 'Proje güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $project->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Proje silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/comments
+// ---------------------------------------------------------------------------
+
+function handleComments($user, $projectId, $method, $commentId)
+{
+    if ($commentId === '') {
+        if ($method === 'GET') {
+            $comments = Comment::with(['user', 'mentions.user'])
+                ->where('project_id', $projectId)
+                ->orderBy('created_at', 'desc')
+                ->get()
+                ->map(function ($comment) {
+                    return $this['api']->alterApiFormatProjectComment($comment);
+                })
+                ->values()
+                ->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'comments' => $comments,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $text = trim((string) ($payload['comment'] ?? $payload['body'] ?? ''));
+        if ($text === '') {
+            return $this['api']->alterApiError('comment alanı gereklidir', 422);
+        }
+
+        $comment = new Comment();
+        $comment->project_id = $projectId;
+        $comment->user_id = $user->id;
+        $comment->comment = $text;
+        $comment->save();
+
+        $this->syncMentions($comment, $payload, $projectId);
+        $comment->load(['user', 'mentions.user']);
+
+        $this['api']->alterApiRecordProjectHistory($projectId, $user, 'bir yorum ekledi');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'comment' => $this['api']->alterApiFormatProjectComment($comment),
+            'message' => 'Yorum eklendi',
+        ], 201);
+    }
+
+    $comment = Comment::with(['user', 'mentions.user'])
+        ->where('project_id', $projectId)
+        ->find((int) $commentId);
+
+    if (!$comment) {
+        return $this['api']->alterApiError('Yorum bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'comment' => $this['api']->alterApiFormatProjectComment($comment),
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserCanManageProjectRecord($user, $projectId, $comment->user_id)) {
+        return $this['api']->alterApiError('Bu yorumu değiştirme yetkiniz yok', 403);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+
+        if (array_key_exists('comment', $payload) || array_key_exists('body', $payload)) {
+            $text = trim((string) ($payload['comment'] ?? $payload['body'] ?? ''));
+            if ($text === '') {
+                return $this['api']->alterApiError('comment alanı gereklidir', 422);
+            }
+            $comment->comment = $text;
+        }
+
+        $comment->save();
+        $this->syncMentions($comment, $payload, $projectId);
+        $comment->load(['user', 'mentions.user']);
+
+        $this['api']->alterApiRecordProjectHistory($projectId, $user, 'bir yorumu güncelledi');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'comment' => $this['api']->alterApiFormatProjectComment($comment),
+            'message' => 'Yorum güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $comment->mentions()->delete();
+        $comment->delete();
+
+        $this['api']->alterApiRecordProjectHistory($projectId, $user, 'bir yorumu sildi');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Yorum silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+/**
+ * Mentions are only rewritten when the caller actually sent the field, so a
+ * plain text edit keeps the existing tags.
+ */
+function syncMentions($comment, array $payload, $projectId)
+{
+    $ids = [];
+    if (array_key_exists('mention_user_ids', $payload) || array_key_exists('mentions', $payload)) {
+        $ids = $payload['mention_user_ids'] ?? $payload['mentions'] ?? [];
+    }
+
+    $ids = array_merge((array) $ids, $this['api']->alterApiMentionIdsFromCommentText($comment->comment));
+    $ids = $this['api']->alterApiFilterMentionableUserIds($projectId, $ids);
+    $this['api']->alterApiSyncCommentMentions($comment, $ids);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/members
+// ---------------------------------------------------------------------------
+
+function handleMembers($user, $projectId, $method, $memberId)
+{
+    if ($memberId === '') {
+        if ($method === 'GET') {
+            $members = Member::with('user')
+                ->where('project_id', $projectId)
+                ->orderBy('created_at', 'desc')
+                ->get()
+                ->map(function ($member) {
+                    return $this->formatMember($member);
+                })
+                ->values()
+                ->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'members' => $members,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if ($response = $this->requireProjectAdmin($user, $projectId)) {
+            return $response;
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $targetUserId = (int) ($payload['user_id'] ?? 0);
+        if (!$targetUserId || !User::find($targetUserId)) {
+            return $this['api']->alterApiError('Geçerli user_id gereklidir', 422);
+        }
+
+        $role = strtolower((string) ($payload['role'] ?? 'member'));
+        if (!in_array($role, ['admin', 'member'], true)) {
+            $role = 'member';
+        }
+
+        $existing = Member::query()
+            ->where('project_id', $projectId)
+            ->where('user_id', $targetUserId)
+            ->whereNull('deleted_at')
+            ->first();
+
+        if ($existing) {
+            return $this['api']->alterApiError('Kullanıcı zaten proje üyesi', 422);
+        }
+
+        $member = new Member();
+        $member->project_id = $projectId;
+        $member->user_id = $targetUserId;
+        $member->role = $role;
+        $member->save();
+        $member->load('user');
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiUserDisplayName($member->user) . ' kullanıcısını ekibe ekledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'member' => $this->formatMember($member),
+            'message' => 'Üye eklendi',
+        ], 201);
+    }
+
+    $member = Member::with('user')->where('project_id', $projectId)->find((int) $memberId);
+    if (!$member) {
+        return $this['api']->alterApiError('Üye bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'member' => $this->formatMember($member),
+        ]);
+    }
+
+    // Adding and removing teammates is an admin-only action.
+    if ($response = $this->requireProjectAdmin($user, $projectId)) {
+        return $response;
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+        $beforeRole = (string) $member->role;
+
+        if (array_key_exists('role', $payload)) {
+            $role = strtolower((string) $payload['role']);
+            if (in_array($role, ['admin', 'member'], true)) {
+                $member->role = $role;
+            }
+        }
+
+        $member->save();
+        $member->load('user');
+
+        if ((string) $member->role !== $beforeRole) {
+            $this['api']->alterApiRecordProjectHistory(
+                $projectId,
+                $user,
+                $this['api']->alterApiUserDisplayName($member->user) . ' kullanıcısının rolünü '
+                    . $this['api']->alterApiRoleLabel($member->role) . ' olarak değiştirdi'
+            );
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'member' => $this->formatMember($member),
+            'message' => 'Üye güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $targetName = $this['api']->alterApiUserDisplayName($member->user);
+        $member->delete();
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $targetName . ' kullanıcısını ekipten çıkardı'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Üye kaldırıldı',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function formatMember($member)
+{
+    return [
+        'id' => (int) $member->id,
+        'project_id' => $member->project_id ? (int) $member->project_id : null,
+        'user_id' => $member->user_id ? (int) $member->user_id : null,
+        'role' => $member->role,
+        'user' => $this['api']->alterApiFormatUserBrief($member->user),
+        'created_at' => $member->created_at ? (string) $member->created_at : null,
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/files
+// ---------------------------------------------------------------------------
+
+function handleFiles($user, $projectId, $method, $fileId, $action)
+{
+    if ($fileId === '') {
+        if ($method === 'GET') {
+            $files = ProjectFile::with(['file', 'project', 'user'])
+                ->where('project_id', $projectId)
+                ->orderBy('updated_at', 'desc')
+                ->get()
+                ->filter(function ($fileModel) use ($user) {
+                    return $this['api']->alterApiFileVisibleToUser($user, $fileModel);
+                })
+                ->map(function ($fileModel) {
+                    return $this['api']->alterApiFormatPortalFile($fileModel);
+                })
+                ->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'files' => $files,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $input = $this['api']->alterApiParsePayload(true);
+
+        $title = trim((string) ($input['title'] ?? $input['name'] ?? ''));
+        if ($title === '') {
+            return $this['api']->alterApiError('title veya name alanı gereklidir', 422);
+        }
+
+        $note = $this['api']->alterApiFileVersionNote($input);
+        if ($note === '') {
+            return $this['api']->alterApiError('Sürüm notu gereklidir', 422);
+        }
+
+        $upload = $this->uploadedFile();
+        if (!$upload) {
+            return $this['api']->alterApiError('file alanı (dosya) gereklidir', 422);
+        }
+
+        $fileModel = new ProjectFile();
+        $fileModel->project_id = $projectId;
+        $fileModel->user_id = $user->id;
+        $fileModel->title = $title;
+        $fileModel->category = $input['category'] ?? null;
+        $fileModel->is_private = !empty($input['is_private']);
+        $fileModel->subcontractor_id = $input['subcontractor_id'] ?? null;
+        $fileModel->data = [
+            'versions' => [],
+            'current_note' => $note,
+        ];
+        $fileModel->file = $upload;
+        $fileModel->save();
+        $fileModel->load(['file', 'project', 'user']);
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $title . '» dosyasını yükledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'file' => $this['api']->alterApiFormatPortalFile($fileModel),
+            'message' => 'Dosya yüklendi',
+        ], 201);
+    }
+
+    $fileQuery = ProjectFile::with(['file', 'project', 'user']);
+    if ((int) $projectId > 0) {
+        $fileQuery->where('project_id', $projectId);
+    } else {
+        $fileQuery->where(function ($query) {
+            $query->whereNull('project_id')->orWhere('project_id', 0);
+        });
+    }
+    $fileModel = $fileQuery->find((int) $fileId);
+
+    if (!$fileModel) {
+        return $this['api']->alterApiError('Dosya bulunamadı', 404);
+    }
+
+    if ($action === 'versions') {
+        return $this->handleFileVersions($user, $projectId, $method, $fileModel);
+    }
+
+    if ($action === 'download') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!$this['api']->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this['api']->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+
+        $payload = ['resource' => 'file', 'id' => $fileModel->id];
+        if (Request::get('version') !== null && Request::get('version') !== '') {
+            $payload['version'] = Request::get('version');
+        }
+
+        return $this['api']->alterApiIssueDownloadRedirect($user, $payload);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($method === 'GET') {
+        if (!$this['api']->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this['api']->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'file' => $this['api']->alterApiFormatPortalFile($fileModel),
+        ]);
+    }
+
+    // Uploader may manage their own file; project admins may manage any file.
+    if (!$this['api']->alterApiUserCanManageFile($user, $fileModel)) {
+        return $this['api']->alterApiError('Bu dosyayı yönetme yetkiniz yok', 403);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+        $beforeTitle = (string) $fileModel->title;
+        $beforeCategory = (string) $fileModel->category;
+        $beforePrivate = !empty($fileModel->is_private);
+        $beforeProjectId = (int) $fileModel->project_id;
+
+        if (array_key_exists('title', $payload) || array_key_exists('name', $payload)) {
+            $fileModel->title = trim((string) ($payload['title'] ?? $payload['name']));
+        }
+        if (array_key_exists('category', $payload)) {
+            $fileModel->category = $payload['category'];
+        }
+        if (array_key_exists('is_private', $payload)) {
+            $fileModel->is_private = !empty($payload['is_private']);
+        }
+        if (array_key_exists('subcontractor_id', $payload)) {
+            $fileModel->subcontractor_id = $payload['subcontractor_id'] ?: null;
+        }
+        if (array_key_exists('project_id', $payload)) {
+            $rawProject = $payload['project_id'];
+            $detach = $rawProject === null || $rawProject === '' || (int) $rawProject <= 0;
+            if ($detach) {
+                $fileModel->project_id = null;
+            } else {
+                $newProjectId = (int) $rawProject;
+                if (!$this['api']->alterApiUserCanAccessProject($user, $newProjectId)) {
+                    return $this['api']->alterApiError('Hedef projeye erişim yetkiniz yok', 403);
+                }
+                $fileModel->project_id = $newProjectId;
+            }
+        }
+
+        $fileModel->save();
+        $fileModel->load(['file', 'project', 'user']);
+
+        $label = $this['api']->alterApiQuoteHistoryValue($fileModel->title ?: $beforeTitle);
+        if ((string) $fileModel->title !== $beforeTitle && $beforeTitle !== '') {
+            $this['api']->alterApiRecordProjectHistory(
+                $projectId,
+                $user,
+                $this['api']->alterApiQuoteHistoryValue($beforeTitle) . ' dosyasını '
+                    . $this['api']->alterApiQuoteHistoryValue($fileModel->title) . ' olarak yeniden adlandırdı'
+            );
+        }
+        if ((string) $fileModel->category !== $beforeCategory) {
+            $this['api']->alterApiRecordProjectHistory(
+                $projectId,
+                $user,
+                $label . ' dosyasının kategorisini güncelledi'
+            );
+        }
+        if (!empty($fileModel->is_private) !== $beforePrivate) {
+            $this['api']->alterApiRecordProjectHistory(
+                $projectId,
+                $user,
+                $label . ' dosyasını ' . (!empty($fileModel->is_private) ? 'özel yaptı' : 'herkese açtı')
+            );
+        }
+        if ((int) $fileModel->project_id !== $beforeProjectId) {
+            $movedNote = empty($fileModel->project_id)
+                ? $label . ' dosyasını genel dosyalara taşıdı'
+                : $label . ' dosyasını başka projeye taşıdı';
+            $this['api']->alterApiRecordProjectHistory(
+                $beforeProjectId > 0 ? $beforeProjectId : $projectId,
+                $user,
+                $movedNote
+            );
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'file' => $this['api']->alterApiFormatPortalFile($fileModel),
+            'message' => 'Dosya güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $title = (string) $fileModel->title;
+        $fileModel->delete();
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $title . '» dosyasını kaldırdı'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Dosya silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+/**
+ * Replaces the attachment and archives the previous one on disk under
+ * the file's jsonable `data` column so every upload keeps a downloadable version.
+ */
+function handleFileVersions($user, $projectId, $method, $fileModel)
+{
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if (!$this['api']->alterApiUserCanManageFile($user, $fileModel)) {
+        return $this['api']->alterApiError('Bu dosyayı yönetme yetkiniz yok', 403);
+    }
+
+    $upload = $this->uploadedFile();
+    if (!$upload) {
+        return $this['api']->alterApiError('file alanı (dosya) gereklidir', 422);
+    }
+
+    $input = $this['api']->alterApiParsePayload(true);
+    $note = $this['api']->alterApiFileVersionNote($input);
+    if ($note === '') {
+        return $this['api']->alterApiError('Sürüm notu gereklidir', 422);
+    }
+
+    if ($fileModel->file) {
+        $this['api']->alterApiArchivePortalFileVersion($fileModel);
+    }
+
+    $data = is_array($fileModel->data) ? $fileModel->data : [];
+    $data['current_note'] = $note;
+    $fileModel->data = $data;
+    $fileModel->file = $upload;
+    $fileModel->user_id = $user->id;
+
+    if (!empty($input['title']) || !empty($input['name'])) {
+        $fileModel->title = trim((string) ($input['title'] ?? $input['name']));
+    }
+
+    $fileModel->save();
+    $fileModel->load(['file', 'project', 'user']);
+
+    $this['api']->alterApiRecordProjectHistory(
+        $projectId,
+        $user,
+        '«' . $fileModel->title . '» dosyasının yeni sürümünü yükledi'
+    );
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'file' => $this['api']->alterApiFormatPortalFile($fileModel),
+        'message' => 'Yeni sürüm yüklendi',
+    ], 201);
+}
+
+function uploadedFile()
+{
+    if (Input::hasFile('file')) {
+        return Input::file('file');
+    }
+
+    if (Input::hasFile('upload')) {
+        return Input::file('upload');
+    }
+
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/worklogs — hours booked against the project (pursantaj)
+// ---------------------------------------------------------------------------
+
+function handleWorklogs($user, $projectId, $method, $worklogId)
+{
+    if ($worklogId === '') {
+        if ($method === 'GET') {
+            $query = Log::with('user')->where('project_id', $projectId);
+
+            if ($this['api']->alterApiUserIsProjectAdmin($user, $projectId) || $this['api']->alterApiUserSeesAllProjects($user)) {
+                if ($requestedUserId = Request::get('user_id')) {
+                    $query->where('user_id', (int) $requestedUserId);
+                }
+            } else {
+                $query->where('user_id', (int) $user->id);
+            }
+
+            $logs = $query
+                ->orderBy('worked_at', 'desc')
+                ->orderBy('created_at', 'desc')
+                ->get()
+                ->map(function ($log) {
+                    return $this['api']->alterApiFormatWorklog($log);
+                })
+                ->values()
+                ->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'worklogs' => $logs,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+
+        $type = strtolower(trim((string) ($payload['type'] ?? 'hours')));
+        if (!in_array($type, ['day', 'halfday', 'hours'], true)) {
+            return $this['api']->alterApiError('type day, halfday veya hours olmalıdır', 422);
+        }
+
+        $targetUserId = (int) ($payload['user_id'] ?? $user->id);
+        if ($targetUserId !== (int) $user->id && !$this['api']->alterApiUserIsProjectAdmin($user, $projectId)) {
+            return $this['api']->alterApiError('Başka kullanıcı adına kayıt için yönetici olmalısınız', 403);
+        }
+        if (!User::find($targetUserId)) {
+            return $this['api']->alterApiError('Geçerli user_id gereklidir', 422);
+        }
+
+        $log = new Log();
+        $log->project_id = $projectId;
+        $log->user_id = $targetUserId;
+        $log->type = $type;
+        $log->hours = $type === 'hours' ? ($payload['hours'] ?? null) : null;
+        $log->description = $payload['description'] ?? null;
+        $log->worked_at = $payload['worked_at'] ?? date('Y-m-d');
+        $log->save();
+        $log->load('user');
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiWorklogSummary($log->type, $log->hours, $log->worked_at) . ' ekledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'worklog' => $this['api']->alterApiFormatWorklog($log),
+            'message' => 'Çalışma kaydı eklendi',
+        ], 201);
+    }
+
+    $log = Log::with('user')->where('project_id', $projectId)->find((int) $worklogId);
+    if (!$log) {
+        return $this['api']->alterApiError('Çalışma kaydı bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        if ((int) $log->user_id !== (int) $user->id && !$this['api']->alterApiUserIsProjectAdmin($user, $projectId)) {
+            return $this['api']->alterApiError('Bu kaydı görme yetkiniz yok', 403);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'worklog' => $this['api']->alterApiFormatWorklog($log),
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserCanManageProjectRecord($user, $projectId, $log->user_id)) {
+        return $this['api']->alterApiError('Bu kaydı değiştirme yetkiniz yok', 403);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+
+        if (array_key_exists('type', $payload)) {
+            $type = strtolower(trim((string) $payload['type']));
+            if (!in_array($type, ['day', 'halfday', 'hours'], true)) {
+                return $this['api']->alterApiError('type day, halfday veya hours olmalıdır', 422);
+            }
+            $log->type = $type;
+        }
+
+        foreach (['hours', 'description', 'worked_at'] as $field) {
+            if (array_key_exists($field, $payload)) {
+                $log->{$field} = $payload[$field];
+            }
+        }
+
+        if ($log->type !== 'hours') {
+            $log->hours = null;
+        }
+
+        $log->save();
+        $log->load('user');
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiWorklogSummary($log->type, $log->hours, $log->worked_at) . ' güncelledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'worklog' => $this['api']->alterApiFormatWorklog($log),
+            'message' => 'Çalışma kaydı güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $summary = $this['api']->alterApiWorklogSummary($log->type, $log->hours, $log->worked_at);
+        $log->delete();
+
+        $this['api']->alterApiRecordProjectHistory($projectId, $user, $summary . ' sildi');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Çalışma kaydı silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/history
+// ---------------------------------------------------------------------------
+
+function handleHistory($user, $projectId, $method, $historyId)
+{
+    if ($historyId === '') {
+        if ($method === 'GET') {
+            $items = History::with('user')
+                ->where('project_id', $projectId)
+                ->orderBy('created_at', 'desc')
+                ->get()
+                ->map(function ($item) {
+                    return $this['api']->alterApiFormatProjectHistory($item);
+                })
+                ->values()
+                ->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'history' => $items,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        // Manual notes are allowed, but the portal Etkinlik feed is primarily
+        // fed by automatic task/member/subcontractor/file activity lines.
+        $payload = $this['api']->alterApiParsePayload();
+        $note = trim((string) ($payload['note'] ?? ''));
+        if ($note === '') {
+            return $this['api']->alterApiError('note alanı gereklidir', 422);
+        }
+
+        $item = $this['api']->alterApiRecordProjectHistory($projectId, $user, $note);
+        $item->load('user');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'history' => $this['api']->alterApiFormatProjectHistory($item),
+            'message' => 'Etkinlik eklendi',
+        ], 201);
+    }
+
+    $item = History::with('user')->where('project_id', $projectId)->find((int) $historyId);
+    if (!$item) {
+        return $this['api']->alterApiError('Etkinlik bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'history' => $this['api']->alterApiFormatProjectHistory($item),
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserCanManageProjectRecord($user, $projectId, $item->user_id)) {
+        return $this['api']->alterApiError('Bu kaydı değiştirme yetkiniz yok', 403);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+        if (!array_key_exists('note', $payload)) {
+            return $this['api']->alterApiError('note alanı gereklidir', 422);
+        }
+
+        $note = trim((string) $payload['note']);
+        if ($note === '') {
+            return $this['api']->alterApiError('note alanı gereklidir', 422);
+        }
+
+        $item->note = $note;
+        $item->save();
+        $item->load('user');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'history' => $this['api']->alterApiFormatProjectHistory($item),
+            'message' => 'Etkinlik güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $item->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Etkinlik silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/subcontractors
+// ---------------------------------------------------------------------------
+
+function handleSubcontractors($user, $projectId, $method, $subcontractorId, $action = '', $extra = '')
+{
+    if ($subcontractorId !== '' && $action === 'contracts') {
+        return $this->handleSubcontractorContracts($user, $projectId, (int) $subcontractorId, $method, $extra);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($subcontractorId === '') {
+        if ($method === 'GET') {
+            $links = ProjectSubcontractor::with('subcontractor')
+                ->where('project_id', $projectId)
+                ->orderBy('created_at', 'desc')
+                ->get()
+                ->map(function ($link) {
+                    return $this['api']->alterApiFormatAssignedSubcontractor($link);
+                })
+                ->values()
+                ->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'subcontractors' => $links,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if ($response = $this->requireProjectAdmin($user, $projectId)) {
+            return $response;
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $targetId = (int) ($payload['subcontractor_id'] ?? 0);
+        $subcontractor = $targetId ? Subcontractor::find($targetId) : null;
+        if (!$subcontractor) {
+            return $this['api']->alterApiError('Geçerli subcontractor_id gereklidir', 422);
+        }
+
+        $link = ProjectSubcontractor::withTrashed()
+            ->where('project_id', $projectId)
+            ->where('subcontractor_id', $targetId)
+            ->first();
+
+        if ($link && !$link->deleted_at) {
+            return $this['api']->alterApiError('Taşeron zaten bu projeye bağlı', 422);
+        }
+
+        if ($link) {
+            $link->restore();
+        } else {
+            $link = new ProjectSubcontractor();
+            $link->project_id = $projectId;
+            $link->subcontractor_id = $targetId;
+            $link->save();
+        }
+
+        $link->load('subcontractor');
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $this->subcontractorLabel($subcontractor) . '» taşeronunu projeye bağladı'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'subcontractor' => $this['api']->alterApiFormatAssignedSubcontractor($link),
+            'message' => 'Taşeron projeye bağlandı',
+        ], 201);
+    }
+
+    $link = ProjectSubcontractor::with('subcontractor')
+        ->where('project_id', $projectId)
+        ->where('subcontractor_id', (int) $subcontractorId)
+        ->first();
+
+    if (!$link) {
+        return $this['api']->alterApiError('Taşeron bu projeye bağlı değil', 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'subcontractor' => $this['api']->alterApiFormatAssignedSubcontractor($link),
+        ]);
+    }
+
+    if ($method !== 'DELETE') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if ($response = $this->requireProjectAdmin($user, $projectId)) {
+        return $response;
+    }
+
+    $label = $this->subcontractorLabel($link->subcontractor);
+    $link->delete();
+
+    $this['api']->alterApiRecordProjectHistory(
+        $projectId,
+        $user,
+        '«' . $label . '» taşeronunu projeden çıkardı'
+    );
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Taşeron projeden çıkarıldı',
+    ]);
+}
+
+function handleSubcontractorContracts($user, $projectId, $subcontractorId, $method, $contractId)
+{
+    $link = ProjectSubcontractor::with('subcontractor')
+        ->where('project_id', $projectId)
+        ->where('subcontractor_id', $subcontractorId)
+        ->first();
+
+    if (!$link) {
+        return $this['api']->alterApiError('Taşeron bu projeye bağlı değil', 404);
+    }
+
+    $this['api']->alterApiEnsureSubcontractorContractTable();
+
+    if ($contractId === '') {
+        if ($method === 'GET') {
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'contracts' => $this['api']->alterApiSubcontractorContracts($projectId, $subcontractorId),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if ($response = $this->requireProjectAdmin($user, $projectId)) {
+            return $response;
+        }
+
+        $note = trim((string) Input::get('note', ''));
+        if ($note === '') {
+            return $this['api']->alterApiError('Sözleşme notu gereklidir', 422);
+        }
+
+        $upload = Input::file('file');
+        if (!$upload) {
+            return $this['api']->alterApiError('Sözleşme dosyası gereklidir', 422);
+        }
+
+        $stored = new \System\Models\File();
+        $stored->is_public = false;
+        $stored->fromPost($upload);
+        $stored->is_public = false;
+        $stored->attachment_type = 'alter.portal.subcontractor_contract';
+        $stored->save();
+
+        $now = Carbon::now();
+        $id = \DB::table('livstag_projectmanager_subcontractor_contracts')->insertGetId([
+            'project_id' => $projectId,
+            'subcontractor_id' => $subcontractorId,
+            'user_id' => (int) $user->id,
+            'note' => $note,
+            'file_id' => (int) $stored->id,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        $stored->attachment_id = (int) $id;
+        $stored->save();
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $this->subcontractorLabel($link->subcontractor) . '» bağlantısına sözleşme ekledi'
+        );
+
+        $created = $this['api']->alterApiFindSubcontractorContract((int) $id);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'contract' => $created,
+            'message' => 'Sözleşme eklendi',
+        ], 201);
+    }
+
+    if (!ctype_digit((string) $contractId)) {
+        return $this['api']->alterApiError('Geçersiz sözleşme kimliği', 404);
+    }
+
+    $row = \DB::table('livstag_projectmanager_subcontractor_contracts')
+        ->where('id', (int) $contractId)
+        ->where('project_id', $projectId)
+        ->where('subcontractor_id', $subcontractorId)
+        ->whereNull('deleted_at')
+        ->first();
+
+    if (!$row) {
+        return $this['api']->alterApiError('Sözleşme bulunamadı', 404);
+    }
+
+    if ($method !== 'DELETE') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if ($response = $this->requireProjectAdmin($user, $projectId)) {
+        return $response;
+    }
+
+    \DB::table('livstag_projectmanager_subcontractor_contracts')
+        ->where('id', (int) $row->id)
+        ->update([
+            'deleted_at' => Carbon::now(),
+            'updated_at' => Carbon::now(),
+        ]);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Sözleşme silindi',
+    ]);
+}
+
+function subcontractorLabel($subcontractor)
+{
+    if (!$subcontractor) {
+        return 'Taşeron';
+    }
+
+    $label = trim((string) ($subcontractor->company ?: $subcontractor->name));
+
+    return $label !== '' ? $label : 'Taşeron';
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/communications — read only
+// ---------------------------------------------------------------------------
+
+/**
+ * Portal users read correspondence but never create it; letters are ingested
+ * by the back office and the incoming webhook.
+ */
+function handleCommunications($user, $projectId, $method, $communicationId)
+{
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Yazışmalar bu uçtan yalnızca görüntülenebilir', 405);
+    }
+
+    if ($communicationId === '') {
+        $communications = Communication::with(['file', 'attachments', 'project'])
+            ->where('project_id', $projectId)
+            ->orderBy('communicated_at', 'desc')
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->filter(function ($communication) use ($user) {
+                return $this['api']->alterApiCommunicationVisibleToUser($user, $communication);
+            })
+            ->map(function ($communication) {
+                return $this['api']->alterApiFormatCommunication($communication);
+            })
+            ->values();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'communications' => $communications,
+        ]);
+    }
+
+    $communication = Communication::with(['file', 'attachments', 'project'])
+        ->where('project_id', $projectId)
+        ->find((int) $communicationId);
+
+    if (!$communication) {
+        return $this['api']->alterApiError('Yazışma bulunamadı', 404);
+    }
+
+    if (!$this['api']->alterApiCommunicationVisibleToUser($user, $communication)) {
+        return $this['api']->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'communication' => $this['api']->alterApiFormatCommunication($communication),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/tasklists
+// ---------------------------------------------------------------------------
+
+function handleTasklists($user, $projectId, $method, $tasklistId)
+{
+    if ($tasklistId === '') {
+        if ($method === 'GET') {
+            $withTasks = Request::get('include') === 'tasks';
+
+            $query = Tasklist::where('project_id', $projectId)->orderBy('created_at', 'desc');
+            if ($withTasks) {
+                $query->with('tasks.user');
+            }
+
+            $lists = $query->get();
+            if ($withTasks) {
+                $nested = [];
+                foreach ($lists as $tasklist) {
+                    foreach ($tasklist->tasks as $task) {
+                        $nested[] = $task;
+                    }
+                }
+                $this['api']->alterApiAttachTaskCommentCounts($nested);
+            }
+
+            $lists = $lists->map(function ($tasklist) use ($withTasks) {
+                return $this['api']->alterApiFormatTasklist($tasklist, $withTasks);
+            })->values()->all();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'tasklists' => $lists,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $name = trim((string) ($payload['name'] ?? $payload['phase'] ?? ''));
+        if ($name === '') {
+            return $this['api']->alterApiError('name alanı gereklidir', 422);
+        }
+
+        $existing = Tasklist::where('project_id', $projectId)->where('name', $name)->first();
+        if ($existing) {
+            return $this['api']->alterApiError('Bu isimde bir liste zaten var', 422);
+        }
+
+        $tasklist = new Tasklist();
+        $tasklist->project_id = $projectId;
+        $tasklist->name = $name;
+        $tasklist->slug = Str::slug($name);
+        $tasklist->description = $payload['description'] ?? null;
+        $tasklist->status = $payload['status'] ?? 'active';
+        $tasklist->save();
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $name . '» listesini oluşturdu'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'tasklist' => $this['api']->alterApiFormatTasklist($tasklist),
+            'message' => 'Liste oluşturuldu',
+        ], 201);
+    }
+
+    $tasklist = Tasklist::where('project_id', $projectId)->find((int) $tasklistId);
+    if (!$tasklist) {
+        return $this['api']->alterApiError('Liste bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        $tasklist->load('tasks.user');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'tasklist' => $this['api']->alterApiFormatTasklist($tasklist, true),
+        ]);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+        $beforeName = (string) $tasklist->name;
+
+        if (array_key_exists('name', $payload)) {
+            $name = trim((string) $payload['name']);
+            if ($name === '') {
+                return $this['api']->alterApiError('name alanı gereklidir', 422);
+            }
+            $tasklist->name = $name;
+            $tasklist->slug = Str::slug($name);
+        }
+
+        foreach (['description', 'status'] as $field) {
+            if (array_key_exists($field, $payload)) {
+                $tasklist->{$field} = $payload[$field];
+            }
+        }
+
+        $tasklist->save();
+
+        if ((string) $tasklist->name !== $beforeName && $beforeName !== '') {
+            $this['api']->alterApiRecordProjectHistory(
+                $projectId,
+                $user,
+                $this['api']->alterApiQuoteHistoryValue($beforeName) . ' listesini '
+                    . $this['api']->alterApiQuoteHistoryValue($tasklist->name) . ' olarak yeniden adlandırdı'
+            );
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'tasklist' => $this['api']->alterApiFormatTasklist($tasklist),
+            'message' => 'Liste güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        // The Tasklist relation is declared with 'delete' => true, so its tasks
+        // are soft-deleted along with it.
+        $name = (string) $tasklist->name;
+        $tasklist->delete();
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            '«' . $name . '» listesini sildi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Liste silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/tasks
+// ---------------------------------------------------------------------------
+
+function handleTasks($user, $projectId, $method, $taskId, $action)
+{
+    if ($taskId === '') {
+        if ($method === 'GET') {
+            $query = Task::with(['user', 'tasklist.project'])
+                ->whereIn('tasklist_id', Tasklist::where('project_id', $projectId)->pluck('id'));
+
+            if ($tasklistId = Request::get('tasklist_id')) {
+                $query->where('tasklist_id', (int) $tasklistId);
+            }
+            if ($status = Request::get('status')) {
+                $query->where('status', $this['api']->alterApiMapTaskStatusIn($status));
+            }
+
+            $taskModels = $query->orderBy('id')->get();
+            $this['api']->alterApiAttachTaskCommentCounts($taskModels);
+            $tasks = $taskModels->map(function ($task) {
+                return $this['api']->alterApiFormatTask($task);
+            })->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'tasks' => $tasks,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if ($error = $this->requireProjectAdmin($user, $projectId)) {
+            return $error;
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $name = trim((string) ($payload['name'] ?? $payload['title'] ?? $payload['task'] ?? ''));
+        if ($name === '') {
+            return $this['api']->alterApiError('name veya title alanı gereklidir', 422);
+        }
+
+        if (!empty($payload['tasklist_id'])) {
+            $tasklist = Tasklist::where('project_id', $projectId)->find((int) $payload['tasklist_id']);
+            if (!$tasklist) {
+                return $this['api']->alterApiError('Geçersiz tasklist_id', 422);
+            }
+        } else {
+            $tasklist = $this['api']->alterApiResolveTasklist(
+                $projectId,
+                $payload['group_name'] ?? $payload['phase'] ?? 'Genel'
+            );
+        }
+
+        $task = new Task();
+        $task->tasklist_id = $tasklist->id;
+        $task->user_id = $payload['user_id'] ?? $user->id;
+        $task->name = $name;
+        $task->slug = Str::slug($name);
+        $task->description = $payload['description'] ?? null;
+        $task->priority = $payload['priority'] ?? null;
+        if ($error = $this['api']->alterApiAssignTaskSchedule($task, $payload)) {
+            return $error;
+        }
+        $this['api']->alterApiApplyTaskStatus(
+            $task,
+            $this['api']->alterApiMapTaskStatusIn($payload['status'] ?? 'open'),
+            $payload
+        );
+        $task->save();
+        $task->load(['user', 'tasklist.project']);
+        $this['api']->alterApiSyncTaskCalendarEvent($task);
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiTaskCardLabel($task) . ' '
+                . $this['api']->alterApiTaskListLabel($tasklist->name) . ' listesine ekledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'task' => $this['api']->alterApiFormatTask($task),
+            'message' => 'Görev oluşturuldu',
+        ], 201);
+    }
+
+    $task = Task::with(['user', 'tasklist.project'])->find((int) $taskId);
+    if (!$task || !$task->tasklist || (int) $task->tasklist->project_id !== (int) $projectId) {
+        return $this['api']->alterApiError('Görev bulunamadı', 404);
+    }
+
+    if ($action === 'comments') {
+        return $this->handleTaskComments($user, $task, $method);
+    }
+
+    if (in_array($action, ['complete', 'cancel', 'reopen'], true)) {
+        return $this->handleTaskTransition($user, $projectId, $method, $task, $action);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'task' => $this['api']->alterApiFormatTask($task),
+        ]);
+    }
+
+    if ($method === 'PATCH' || $method === 'PUT') {
+        $payload = $this['api']->alterApiParsePayload();
+
+        if ($error = $this['api']->alterApiGuardTaskChange($user, $task, $payload)) {
+            return $error;
+        }
+
+        if ($error = $this['api']->alterApiApplyTaskUpdate($task, $payload, $user, $projectId)) {
+            return $error;
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'task' => $this['api']->alterApiFormatTask($task),
+            'message' => 'Görev güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        if (!$this['api']->alterApiTaskAccess($user, $task)['can_manage']) {
+            return $this['api']->alterApiError('Bu görevi silmek için proje yöneticisi olmalısınız', 403);
+        }
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiTaskCardLabel($task) . ' '
+                . $this['api']->alterApiTaskListLabel($task->tasklist->name ?? null) . ' listesinden sildi'
+        );
+        if (!empty($task->event_id) && class_exists(\Livstag\EventManager\Models\Event::class)) {
+            \Livstag\EventManager\Models\Event::where('id', $task->event_id)->delete();
+        }
+        $task->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Görev silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+/**
+ * Dedicated complete/cancel/reopen actions so a client can post just a note
+ * without restating the status.
+ */
+function handleTaskTransition($user, $projectId, $method, $task, $action)
+{
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+
+    $statuses = [
+        'complete' => 'completed',
+        'cancel' => 'cancelled',
+        'reopen' => 'open',
+    ];
+    $status = $statuses[$action];
+    $note = trim((string) ($payload['note'] ?? $payload['cancel_note'] ?? $payload['reopen_note'] ?? $payload['complete_note'] ?? ''));
+
+    if (in_array($action, ['cancel', 'reopen'], true) && $note === '') {
+        return $this['api']->alterApiError('note alanı gereklidir', 422);
+    }
+
+    if ($action === 'complete' && $note !== '') {
+        $payload['complete_note'] = $note;
+    }
+    if ($action === 'cancel' && $note !== '') {
+        $payload['cancel_note'] = $note;
+    }
+    if ($action === 'reopen' && $note !== '') {
+        $payload['reopen_note'] = $note;
+    }
+
+    $payload['status'] = $status;
+
+    if ($error = $this['api']->alterApiGuardTaskChange($user, $task, $payload)) {
+        return $error;
+    }
+
+    if ($error = $this['api']->alterApiApplyTaskUpdate($task, $payload, $user, $projectId)) {
+        return $error;
+    }
+
+    if ($note !== '' && in_array($action, ['cancel', 'reopen'], true)) {
+        $comment = new TaskComment();
+        $comment->task_id = $task->id;
+        $comment->user_id = $user->id;
+        $prefix = $action === 'cancel' ? 'İptal: ' : 'Yeniden açıldı: ';
+        $comment->body = $prefix . $note;
+        $comment->save();
+        $this['api']->alterApiAttachTaskCommentCounts([$task]);
+    }
+
+    $messages = [
+        'complete' => 'Görev tamamlandı',
+        'cancel' => 'Görev iptal edildi',
+        'reopen' => 'Görev yeniden açıldı',
+    ];
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'task' => $this['api']->alterApiFormatTask($task),
+        'message' => $messages[$action],
+    ]);
+}
+
+function handleTaskComments($user, $task, $method)
+{
+    if (!$this['api']->alterApiTaskAccess($user, $task)['can_comment']) {
+        return $this['api']->alterApiError('Bu göreve yorum yapma yetkiniz yok', 403);
+    }
+
+    if ($method === 'GET') {
+        $comments = TaskComment::with('user')
+            ->where('task_id', $task->id)
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->map(function ($comment) {
+                return $this['api']->alterApiFormatTaskComment($comment);
+            })
+            ->values();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'comments' => $comments,
+        ]);
+    }
+
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $body = trim((string) ($payload['body'] ?? $payload['comment'] ?? ''));
+    if ($body === '') {
+        return $this['api']->alterApiError('body alanı gereklidir', 422);
+    }
+
+    $comment = new TaskComment();
+    $comment->task_id = $task->id;
+    $comment->user_id = $user->id;
+    $comment->body = $body;
+    $comment->save();
+    $comment->load('user');
+
+    $this['api']->alterApiRecordProjectHistory(
+        (int) ($task->tasklist->project_id ?? 0),
+        $user,
+        $this['api']->alterApiTaskCardLabel($task) . ' üzerine yorum ekledi'
+    );
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'comment' => $this['api']->alterApiFormatTaskComment($comment),
+        'message' => 'Yorum eklendi',
+    ], 201);
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/:id/work-plan — flat view over tasklists + tasks
+// ---------------------------------------------------------------------------
+
+function handleWorkPlan($user, $projectId, $method)
+{
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'work_plan' => $this->buildWorkPlan($projectId),
+        ]);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+
+    if ($method === 'POST') {
+        $taskName = trim((string) ($payload['task'] ?? $payload['name'] ?? $payload['title'] ?? ''));
+        if ($taskName === '') {
+            return $this['api']->alterApiError('task / name alanı gereklidir', 422);
+        }
+
+        $tasklist = $this['api']->alterApiResolveTasklist(
+            $projectId,
+            $payload['phase'] ?? $payload['group_name'] ?? 'Genel'
+        );
+
+        $task = new Task();
+        $task->tasklist_id = $tasklist->id;
+        $task->user_id = $payload['user_id'] ?? $user->id;
+        $task->name = $taskName;
+        $task->slug = Str::slug($taskName);
+        if ($error = $this['api']->alterApiAssignTaskSchedule($task, $payload)) {
+            return $error;
+        }
+        $this['api']->alterApiApplyTaskStatus(
+            $task,
+            $this['api']->alterApiMapTaskStatusIn($payload['status'] ?? 'pending'),
+            $payload
+        );
+        $task->save();
+        $task->load(['user', 'tasklist.project']);
+        $this['api']->alterApiSyncTaskCalendarEvent($task);
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiTaskCardLabel($task) . ' '
+                . $this['api']->alterApiTaskListLabel($tasklist->name) . ' listesine ekledi'
+        );
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'item' => $this->formatWorkPlanItem($task->fresh('tasklist'), $projectId),
+            'work_plan' => $this->buildWorkPlan($projectId),
+            'message' => 'İş planı maddesi eklendi',
+        ], 201);
+    }
+
+    if ($method === 'PUT' || $method === 'PATCH') {
+        $task = $this->findWorkPlanTask($projectId, $payload['id'] ?? 0);
+        if (!$task) {
+            return $this['api']->alterApiError('İş planı maddesi bulunamadı', 404);
+        }
+
+        // Work plan speaks phase/task/due_date; alterApiApplyTaskUpdate understands both.
+        if (array_key_exists('task', $payload) && !array_key_exists('name', $payload)) {
+            $payload['name'] = $payload['task'];
+        }
+
+        if ($error = $this['api']->alterApiApplyTaskUpdate($task, $payload, $user, $projectId)) {
+            return $error;
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'item' => $this->formatWorkPlanItem($task->fresh('tasklist'), $projectId),
+            'work_plan' => $this->buildWorkPlan($projectId),
+            'message' => 'İş planı maddesi güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $itemId = Request::get('item_id') ?: ($payload['id'] ?? 0);
+        $task = $this->findWorkPlanTask($projectId, $itemId);
+        if (!$task) {
+            return $this['api']->alterApiError('İş planı maddesi bulunamadı', 404);
+        }
+
+        $this['api']->alterApiRecordProjectHistory(
+            $projectId,
+            $user,
+            $this['api']->alterApiTaskCardLabel($task) . ' '
+                . $this['api']->alterApiTaskListLabel($task->tasklist->name ?? null) . ' listesinden sildi'
+        );
+        $task->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'work_plan' => $this->buildWorkPlan($projectId),
+            'message' => 'İş planı maddesi silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function findWorkPlanTask($projectId, $itemId)
+{
+    $task = Task::with('tasklist')->find((int) $itemId);
+
+    if (!$task || (int) ($task->tasklist->project_id ?? 0) !== (int) $projectId) {
+        return null;
+    }
+
+    return $task;
+}
+
+function buildWorkPlan($projectId)
+{
+    $tasklistIds = Tasklist::where('project_id', $projectId)->pluck('id');
+
+    return Task::with('tasklist')
+        ->whereIn('tasklist_id', $tasklistIds)
+        ->orderBy('id')
+        ->get()
+        ->map(function ($task) use ($projectId) {
+            return $this->formatWorkPlanItem($task, $projectId);
+        })
+        ->values()
+        ->all();
+}
+
+function formatWorkPlanItem($task, $projectId)
+{
+    return [
+        'id' => $task->id,
+        'project_id' => $projectId,
+        'phase' => $task->tasklist->name ?? null,
+        'task' => $task->name,
+        'status' => $this['api']->alterApiMapTaskStatusOut($task),
+        'due_date' => $this['api']->alterApiFormatTaskMoment($task->deadline_at),
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// /api/projects/<resource> — cross-project rollups
+//
+// These mirror the project-scoped handlers above but span every project the
+// caller can access, which is what the portal's flat Files/Tasks/Yazışmalar/
+// Taşeronlar screens need.
+// ---------------------------------------------------------------------------
+
+function handleGlobalResource($user, $resource, $method)
+{
+    $id = (string) $this->param('resource');
+    $action = strtolower(trim((string) $this->param('resource_id')));
+
+    if ($id !== '' && !ctype_digit($id)) {
+        return $this['api']->alterApiError('Geçersiz kimlik: ' . $id, 404);
+    }
+
+    switch ($resource) {
+        case 'files':
+            return $this->handleGlobalFiles($user, $method, $id, $action);
+
+        case 'tasks':
+            return $this->handleGlobalTasks($user, $method, $id, $action);
+
+        case 'communications':
+            return $this->handleGlobalCommunications($user, $method, $id, $action);
+
+        case 'subcontractors':
+            return $this->handleGlobalSubcontractors($user, $method, $id, $action);
+
+        case 'worklogs':
+            if ($id !== '') {
+                return $this['api']->alterApiError('Bilinmeyen kaynak: worklogs/' . $id, 404);
+            }
+            return $this->handleGlobalWorklogs($user, $method);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+}
+
+/**
+ * Resolves the project ids a listing should span, honouring ?project_id=.
+ * Returns a JsonResponse when the requested project is not accessible.
+ */
+function globalScopeProjectIds($user)
+{
+    $requestedProjectId = Request::get('project_id');
+
+    if (!$requestedProjectId) {
+        return $this['api']->alterApiUserProjectIds($user);
+    }
+
+    if (!$this['api']->alterApiUserCanAccessProject($user, $requestedProjectId)) {
+        return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+    }
+
+    return [(int) $requestedProjectId];
+}
+
+function handleGlobalFiles($user, $method, $fileId, $action)
+{
+    if ($fileId === '') {
+        if ($method === 'GET') {
+            $requestedProjectId = Request::get('project_id');
+            $wantsGeneral = $requestedProjectId !== null
+                && $requestedProjectId !== ''
+                && (int) $requestedProjectId <= 0;
+
+            $query = ProjectFile::with(['file', 'project', 'user'])
+                ->orderBy('updated_at', 'desc');
+
+            if ($wantsGeneral) {
+                $query->where(function ($inner) {
+                    $inner->whereNull('project_id')->orWhere('project_id', 0);
+                });
+            } else {
+                $projectIds = $this->globalScopeProjectIds($user);
+                if ($projectIds instanceof \Illuminate\Http\JsonResponse) {
+                    return $projectIds;
+                }
+
+                $query->where(function ($inner) use ($projectIds, $requestedProjectId) {
+                    if ($requestedProjectId) {
+                        $inner->whereIn('project_id', !empty($projectIds) ? $projectIds : [-1]);
+                        return;
+                    }
+
+                    $inner->whereNull('project_id')->orWhere('project_id', 0);
+                    if (!empty($projectIds)) {
+                        $inner->orWhereIn('project_id', $projectIds);
+                    }
+                });
+            }
+
+            $files = $query
+                ->get()
+                ->filter(function ($fileModel) use ($user) {
+                    return $this['api']->alterApiFileVisibleToUser($user, $fileModel);
+                })
+                ->map(function ($fileModel) {
+                    return $this['api']->alterApiFormatPortalFile($fileModel);
+                })
+                ->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'files' => $files,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $input = $this['api']->alterApiParsePayload(true);
+        $projectId = (int) ($input['project_id'] ?? 0);
+
+        if (!$projectId || !Project::find($projectId)) {
+            return $this['api']->alterApiError('Geçerli project_id gereklidir', 422);
+        }
+
+        if (!$this['api']->alterApiUserCanAccessProject($user, $projectId)) {
+            return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+        }
+
+        return $this->handleFiles($user, $projectId, 'POST', '', '');
+    }
+
+    $fileModel = ProjectFile::with(['file', 'project', 'user'])->find((int) $fileId);
+    if (!$fileModel) {
+        return $this['api']->alterApiError('Dosya bulunamadı', 404);
+    }
+
+    if ($this['api']->alterApiFileIsGeneral($fileModel)) {
+        $reading = $method === 'GET' || $action === 'download';
+        if ($reading && !$this['api']->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this['api']->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+        if (!$reading && !$this['api']->alterApiUserCanManageFile($user, $fileModel)) {
+            return $this['api']->alterApiError('Bu dosyayı yönetme yetkiniz yok', 403);
+        }
+    } elseif (!$this['api']->alterApiUserCanAccessProject($user, $fileModel->project_id)) {
+        return $this['api']->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+    }
+
+    if ($action === 'download') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!$this['api']->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this['api']->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+
+        $payload = ['resource' => 'file', 'id' => $fileModel->id];
+        if (Request::get('version') !== null && Request::get('version') !== '') {
+            $payload['version'] = Request::get('version');
+        }
+
+        return $this['api']->alterApiIssueDownloadRedirect($user, $payload);
+    }
+
+    if ($action === 'versions') {
+        return $this->handleFileVersions($user, $fileModel->project_id, $method, $fileModel);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    return $this->handleFiles($user, $fileModel->project_id, $method, (string) $fileModel->id, '');
+}
+
+function handleGlobalWorklogs($user, $method)
+{
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $projectIds = $this->globalScopeProjectIds($user);
+    if ($projectIds instanceof \Illuminate\Http\JsonResponse) {
+        return $projectIds;
+    }
+
+    if (empty($projectIds)) {
+        return $this['api']->alterApiJson(['success' => true, 'worklogs' => []]);
+    }
+
+    $adminProjectIds = Member::query()
+        ->where('user_id', (int) $user->id)
+        ->where('role', 'admin')
+        ->whereNull('deleted_at')
+        ->whereIn('project_id', $projectIds)
+        ->pluck('project_id')
+        ->map(function ($id) {
+            return (int) $id;
+        })
+        ->all();
+
+    $query = Log::with(['user', 'project'])
+        ->whereIn('project_id', $projectIds)
+        ->orderByDesc('worked_at')
+        ->orderByDesc('id');
+
+    if (!$this['api']->alterApiUserSeesAllProjects($user)) {
+        $query->where(function ($inner) use ($user, $adminProjectIds) {
+            $inner->where('user_id', (int) $user->id);
+            if (!empty($adminProjectIds)) {
+                $inner->orWhereIn('project_id', $adminProjectIds);
+            }
+        });
+    }
+
+    $search = trim((string) Request::get('q', ''));
+    if ($search !== '') {
+        $query->where(function ($inner) use ($search) {
+            $inner->where('description', 'like', '%' . $search . '%')
+                ->orWhere('type', 'like', '%' . $search . '%');
+        });
+    }
+
+    $logs = $query->limit(500)->get()->map(function ($log) {
+        return $this['api']->alterApiFormatWorklog($log);
+    })->values();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'worklogs' => $logs,
+    ]);
+}
+
+function handleGlobalTasks($user, $method, $taskId, $action)
+{
+    if ($taskId === '') {
+        if ($method === 'GET') {
+            $scope = strtolower(trim((string) Request::get('scope', '')));
+            $projectIds = $this->globalScopeProjectIds($user);
+            if ($projectIds instanceof \Illuminate\Http\JsonResponse) {
+                return $projectIds;
+            }
+
+            $tasks = collect();
+            $projectTasks = collect();
+
+            if ($scope !== 'management' && $scope !== 'assigned_management') {
+                if (!empty($projectIds)) {
+                    $tasklistIds = Tasklist::whereIn('project_id', $projectIds)->pluck('id');
+                    $projectTasksQuery = Task::with(['user', 'tasklist.project'])
+                        ->whereIn('tasklist_id', $tasklistIds)
+                        ->orderBy('id');
+                    if (!$this['api']->alterApiUserSeesAllProjects($user)) {
+                        $projectTasksQuery->where('user_id', (int) $user->id);
+                    }
+                    $projectTasks = $projectTasksQuery->get();
+                }
+            }
+
+            if (Request::get('project_id') === null || Request::get('project_id') === '') {
+                $managementQuery = Task::with(['user'])->whereNull('tasklist_id');
+                if ($scope === 'management') {
+                    if (!$this['api']->alterApiUserIsManagement($user)) {
+                        return $this['api']->alterApiError('Yönetim görevlerini görme yetkiniz yok', 403);
+                    }
+                } else {
+                    $managementQuery->where('user_id', (int) $user->id);
+                }
+
+                $tasks = $tasks->concat($managementQuery->orderBy('id')->get());
+            }
+
+            $tasks = $tasks->concat($projectTasks);
+
+            $formatted = $this['api']->alterApiAttachTaskCommentCounts($tasks)->map(function ($task) {
+                return $this['api']->alterApiFormatTask($task);
+            })->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'tasks' => $formatted,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        $payload = $this->jsonBody();
+        if ($payload === null) {
+            $payload = $this['api']->alterApiParsePayload();
+        }
+        if (!is_array($payload)) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        $projectId = 0;
+
+        if (!empty($payload['tasklist_id'])) {
+            $tasklist = Tasklist::find((int) $payload['tasklist_id']);
+            if (!$tasklist) {
+                return $this['api']->alterApiError('Geçersiz tasklist_id', 422);
+            }
+            $projectId = (int) $tasklist->project_id;
+        } elseif (!empty($payload['project_id'])) {
+            $projectId = (int) $payload['project_id'];
+        }
+
+        if (!$projectId) {
+            return $this->createManagementTask($user, $payload);
+        }
+
+        if (!$this['api']->alterApiUserCanAccessProject($user, $projectId)) {
+            return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+        }
+
+        return $this->handleTasks($user, $projectId, 'POST', '', '');
+    }
+
+    $task = Task::with(['user', 'tasklist.project'])->find((int) $taskId);
+    if (!$task) {
+        return $this['api']->alterApiError('Görev bulunamadı', 404);
+    }
+
+    if (!$task->tasklist) {
+        $isAssignee = (int) $task->user_id === (int) $user->id;
+        $isMgr = $this['api']->alterApiUserIsManagement($user);
+        if (!$isAssignee && !$isMgr) {
+            return $this['api']->alterApiError('Bu göreve erişim yetkiniz yok', 403);
+        }
+
+        if ($action === 'comments') {
+            return $this->handleTaskComments($user, $task, $method);
+        }
+
+        if (in_array($action, ['complete', 'cancel', 'reopen'], true)) {
+            return $this->handleTaskTransition($user, 0, $method, $task, $action);
+        }
+
+        if ($action !== '') {
+            return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+        }
+
+        if ($method === 'GET') {
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'task' => $this['api']->alterApiFormatTask($task),
+            ]);
+        }
+
+        if ($method === 'PATCH' || $method === 'PUT') {
+            $payload = $this['api']->alterApiParsePayload();
+            if ($error = $this['api']->alterApiGuardTaskChange($user, $task, $payload)) {
+                return $error;
+            }
+            if ($error = $this['api']->alterApiApplyTaskUpdate($task, $payload, $user, 0)) {
+                return $error;
+            }
+            $task->load(['user']);
+            $this['api']->alterApiSyncTaskCalendarEvent($task);
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'task' => $this['api']->alterApiFormatTask($task),
+                'message' => 'Görev güncellendi',
+            ]);
+        }
+
+        if ($method === 'DELETE') {
+            if (!$isMgr) {
+                return $this['api']->alterApiError('Yönetim görevini silmek için yetkiniz yok', 403);
+            }
+
+            if (!empty($task->event_id) && class_exists(\Livstag\EventManager\Models\Event::class)) {
+                \Livstag\EventManager\Models\Event::where('id', $task->event_id)->delete();
+            }
+            $task->delete();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'message' => 'Görev silindi',
+            ]);
+        }
+
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $projectId = (int) $task->tasklist->project_id;
+    if (!$this['api']->alterApiUserCanAccessProject($user, $projectId)) {
+        return $this['api']->alterApiError('Bu göreve erişim yetkiniz yok', 403);
+    }
+
+    if ($action === 'comments') {
+        return $this->handleTaskComments($user, $task, $method);
+    }
+
+    if (in_array($action, ['complete', 'cancel', 'reopen'], true)) {
+        return $this->handleTaskTransition($user, $projectId, $method, $task, $action);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    return $this->handleTasks($user, $projectId, $method, (string) $task->id, '');
+}
+
+function createManagementTask($user, array $payload)
+{
+    if (!$this['api']->alterApiUserIsManagement($user)) {
+        return $this['api']->alterApiError('Yönetim görevi oluşturmak için yetkiniz yok', 403);
+    }
+
+    $name = trim((string) ($payload['name'] ?? $payload['title'] ?? $payload['task'] ?? ''));
+    $assigneeId = (int) ($payload['user_id'] ?? $payload['assigned_user_id'] ?? 0);
+    if ($name === '' || !$assigneeId) {
+        return $this['api']->alterApiError('name ve user_id (atanan) gereklidir', 422);
+    }
+
+    $assignee = User::find($assigneeId);
+    if (!$assignee) {
+        return $this['api']->alterApiError('Atanan kullanıcı bulunamadı', 422);
+    }
+
+    $task = new Task();
+    $task->tasklist_id = null;
+    $task->user_id = $assigneeId;
+    $task->name = $name;
+    $task->slug = Str::slug($name);
+    $task->description = $payload['description'] ?? null;
+    if ($error = $this['api']->alterApiAssignTaskSchedule($task, $payload)) {
+        return $error;
+    }
+    $this['api']->alterApiApplyTaskStatus(
+        $task,
+        $this['api']->alterApiMapTaskStatusIn($payload['status'] ?? 'open'),
+        $payload
+    );
+    $task->save();
+    $task->load('user');
+    $this['api']->alterApiSyncTaskCalendarEvent($task);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'task' => $this['api']->alterApiFormatTask($task),
+        'message' => 'Yönetim görevi oluşturuldu',
+    ], 201);
+}
+
+function handleGlobalCommunications($user, $method, $communicationId, $action)
+{
+    if ($communicationId === '') {
+        if ($method === 'GET') {
+            $projectIds = $this->globalScopeProjectIds($user);
+            if ($projectIds instanceof \Illuminate\Http\JsonResponse) {
+                return $projectIds;
+            }
+
+            if (empty($projectIds)) {
+                return $this['api']->alterApiJson(['success' => true, 'communications' => []]);
+            }
+
+            $communications = Communication::with(['file', 'attachments', 'project'])
+                ->whereIn('project_id', $projectIds)
+                ->orderBy('communicated_at', 'desc')
+                ->get()
+                ->filter(function ($communication) use ($user) {
+                    return $this['api']->alterApiCommunicationVisibleToUser($user, $communication);
+                })
+                ->map(function ($communication) {
+                    return $this['api']->alterApiFormatCommunication($communication);
+                })
+                ->values();
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'communications' => $communications,
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this['api']->alterApiError('Yazışma API üzerinden oluşturulamaz', 405);
+    }
+
+    $communication = Communication::with(['file', 'attachments', 'project'])->find((int) $communicationId);
+    if (!$communication) {
+        return $this['api']->alterApiError('Yazışma bulunamadı', 404);
+    }
+
+    if (!$this['api']->alterApiUserCanAccessProject($user, $communication->project_id)) {
+        return $this['api']->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+    }
+
+    if ($action === 'download') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!$this['api']->alterApiCommunicationVisibleToUser($user, $communication)) {
+            return $this['api']->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+        }
+
+        $payload = ['resource' => 'communication', 'id' => $communication->id];
+        if (Request::get('attachment') !== null && Request::get('attachment') !== '') {
+            $payload['attachment'] = Request::get('attachment');
+        }
+
+        return $this['api']->alterApiIssueDownloadRedirect($user, $payload);
+    }
+
+    if ($action === 'regenerate-summary') {
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!method_exists($communication, 'forceQueueAiSummaryJob')) {
+            return $this['api']->alterApiError('Özet yenileme bu ortamda desteklenmiyor', 501);
+        }
+
+        if (!$communication->forceQueueAiSummaryJob()) {
+            return $this['api']->alterApiError('Özet yenileme kuyruğa alınamadı (dosya gerekli olabilir)', 422);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Özet yenileme kuyruğa alındı',
+            'communication' => $this['api']->alterApiFormatCommunication(
+                $communication->fresh(['file', 'attachments', 'project'])
+            ),
+        ]);
+    }
+
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($method === 'GET') {
+        if (!$this['api']->alterApiCommunicationVisibleToUser($user, $communication)) {
+            return $this['api']->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'communication' => $this['api']->alterApiFormatCommunication($communication),
+        ]);
+    }
+
+    if ($method !== 'PUT' && $method !== 'PATCH') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if (!$this['api']->alterApiUserSeesAllProjects($user)) {
+        return $this['api']->alterApiError('Bu işlem için Yönetim grubu gereklidir', 403);
+    }
+
+    $payload = $this['api']->alterApiParsePayload(true);
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz istek gövdesi', 400);
+    }
+
+    $allowed = [
+        'title', 'institution', 'direction', 'code', 'commtype',
+        'communicated_at', 'document_at', 'summary', 'is_private', 'status', 'raw',
+    ];
+
+    foreach ($allowed as $field) {
+        if (array_key_exists($field, $payload)) {
+            $communication->{$field} = $payload[$field];
+        }
+    }
+
+    if (array_key_exists('subject', $payload)) {
+        $communication->title = $payload['subject'];
+    }
+
+    if (array_key_exists('reference_no', $payload)) {
+        $communication->code = $payload['reference_no'];
+    }
+
+    $communication->save();
+    $this['api']->alterApiApplyCommunicationFiles($communication, $payload);
+    $communication->load(['file', 'attachments', 'project']);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'communication' => $this['api']->alterApiFormatCommunication($communication),
+        'message' => 'Yazışma güncellendi',
+    ]);
+}
+
+function handleGlobalSubcontractors($user, $method, $subcontractorId, $action)
+{
+    if ($action !== '') {
+        return $this['api']->alterApiError('Bilinmeyen işlem: ' . $action, 404);
+    }
+
+    if ($subcontractorId === '') {
+        if ($method === 'GET') {
+            $counts = [];
+            foreach (ProjectSubcontractor::query()->get(['subcontractor_id']) as $link) {
+                $linkedId = (int) $link->subcontractor_id;
+                $counts[$linkedId] = ($counts[$linkedId] ?? 0) + 1;
+            }
+
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'subcontractors' => Subcontractor::orderBy('name')->get()->map(function ($item) use ($counts) {
+                    return $this['api']->alterApiFormatSubcontractor($item, false, (int) ($counts[(int) $item->id] ?? 0));
+                }),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!$this['api']->alterApiUserCanManageSubcontractors($user)) {
+            return $this['api']->alterApiError('Bu işlem için yönetici yetkisi gereklidir', 403);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $name = trim((string) ($payload['name'] ?? $payload['company'] ?? ''));
+
+        if ($name === '') {
+            return $this['api']->alterApiError('name veya company alanı gereklidir', 422);
+        }
+
+        $sub = new Subcontractor();
+        foreach (['name', 'company', 'expertise', 'phone', 'email', 'tax_no', 'address'] as $field) {
+            if (array_key_exists($field, $payload)) {
+                $sub->{$field} = $payload[$field];
+            }
+        }
+        $sub->save();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'subcontractor' => $this['api']->alterApiFormatSubcontractor($sub),
+            'message' => 'Taşeron oluşturuldu',
+        ], 201);
+    }
+
+    $sub = Subcontractor::find((int) $subcontractorId);
+    if (!$sub) {
+        return $this['api']->alterApiError('Taşeron bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'subcontractor' => $this['api']->alterApiFormatSubcontractor($sub, true),
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserCanMaintainRecords($user)) {
+        return $this['api']->alterApiError('Bu işlem için Yönetim veya Bilgi İşlem grubu gereklidir', 403);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload();
+        foreach (['name', 'company', 'expertise', 'phone', 'email', 'tax_no', 'address'] as $field) {
+            if (array_key_exists($field, $payload)) {
+                $sub->{$field} = $payload[$field];
+            }
+        }
+        $sub->save();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'subcontractor' => $this['api']->alterApiFormatSubcontractor($sub->fresh()),
+            'message' => 'Taşeron güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $projectIds = ProjectSubcontractor::where('subcontractor_id', $sub->id)
+            ->pluck('project_id')
+            ->unique()
+            ->values()
+            ->all();
+
+        if (!empty($projectIds)) {
+            return $this['api']->alterApiError(
+                'Taşeron bir veya daha fazla projeye bağlı. Önce proje bağlarını kaldırın.',
+                409,
+                [
+                    'project_count' => count($projectIds),
+                    'project_ids' => $projectIds,
+                ]
+            );
+        }
+
+        $sub->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Taşeron silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+?>
+==

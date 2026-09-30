@@ -1,0 +1,383 @@
+title = "API Dashboard"
+url = "/api/dashboard/:section?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\ProjectManager\Models\Project;
+use Livstag\ProjectManager\Models\Task;
+use Livstag\ProjectManager\Models\Communication;
+use Livstag\ProjectManager\Models\Tasklist;
+use Livstag\FormManager\Models\Submission;
+use Livstag\FormManager\Models\Approver;
+use Livstag\EventManager\Models\Event;
+use Livstag\UserManager\Models\User;
+use Carbon\Carbon;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, OPTIONS')) {
+        return $response;
+    }
+
+    if (Request::method() !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $user = $this['api']->alterApiAuthenticate(['with' => 'groups']);
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $this['api']->alterApiSetTaskViewer($user);
+
+    $section = strtolower(trim((string) $this->param('section')));
+    if ($section === '') {
+        $section = 'summary';
+    }
+
+    $projectIds = $this['api']->alterApiUserProjectIds($user);
+
+    switch ($section) {
+        case 'summary':
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'dashboard' => $this->buildSummary($projectIds),
+            ]);
+
+        case 'activity':
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'activity' => $this->buildActivity($user, $projectIds),
+            ]);
+
+        case 'charts':
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'charts' => ['monthly' => $this->buildMonthly($projectIds)],
+            ]);
+
+        case 'all':
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'dashboard' => $this->buildSummary($projectIds),
+                'activity' => $this->buildActivity($user, $projectIds),
+                'charts' => ['monthly' => $this->buildMonthly($projectIds)],
+                'widgets' => $this->buildWidgets($user, $projectIds),
+            ]);
+
+        case 'widgets':
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'widgets' => $this->buildWidgets($user, $projectIds),
+            ]);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen bölüm: ' . $section, 404);
+}
+
+function buildSummary(array $projectIds)
+{
+    if (empty($projectIds)) {
+        return [
+            'active_projects' => 0,
+            'pending_tasks' => 0,
+            'new_communications' => 0,
+            'project_count' => 0,
+        ];
+    }
+
+    $activeProjects = Project::whereIn('id', $projectIds)
+        ->whereIn('status', ['active', 'ongoing', 'notstarted', 'completed-supervision'])
+        ->count();
+
+    $tasklistIds = Tasklist::whereIn('project_id', $projectIds)->pluck('id');
+    $pendingTasks = Task::whereIn('tasklist_id', $tasklistIds)
+        ->where(function ($q) {
+            $q->whereNull('status')
+                ->orWhereIn('status', ['open', 'pending', 'in_progress', 'notstarted']);
+        })
+        ->whereNull('completed_at')
+        ->whereNull('cancelled_at')
+        ->count();
+
+    $since = Carbon::now('Europe/Istanbul')->subDays(7)->startOfDay();
+    $newCommunications = Communication::whereIn('project_id', $projectIds)
+        ->where('communicated_at', '>=', $since)
+        ->count();
+
+    return [
+        'active_projects' => $activeProjects,
+        'pending_tasks' => $pendingTasks,
+        'new_communications' => $newCommunications,
+        'project_count' => count($projectIds),
+    ];
+}
+
+function buildActivity($user, array $projectIds)
+{
+    $limit = min(50, max(1, (int) Request::get('limit', 20)));
+    $activities = [];
+
+    if (!empty($projectIds)) {
+        $communications = Communication::whereIn('project_id', $projectIds)
+            ->orderBy('communicated_at', 'desc')
+            ->limit($limit)
+            ->get();
+
+        foreach ($communications as $item) {
+            $activities[] = [
+                'type' => 'communication',
+                'id' => $item->id,
+                'title' => $item->title,
+                'project_id' => $item->project_id,
+                'at' => optional($item->communicated_at)->toAtomString(),
+            ];
+        }
+
+        $tasklistIds = Tasklist::whereIn('project_id', $projectIds)->pluck('id');
+        $tasks = Task::whereIn('tasklist_id', $tasklistIds)
+            ->orderBy('updated_at', 'desc')
+            ->limit($limit)
+            ->get();
+
+        foreach ($tasks as $task) {
+            $activities[] = [
+                'type' => 'task',
+                'id' => $task->id,
+                'title' => $task->name,
+                'status' => $task->status,
+                'at' => optional($task->updated_at)->toAtomString(),
+            ];
+        }
+    }
+
+    $submissions = Submission::where('user_id', $user->id)
+        ->orderBy('submitted_at', 'desc')
+        ->limit($limit)
+        ->get();
+
+    foreach ($submissions as $submission) {
+        $activities[] = [
+            'type' => 'submission',
+            'id' => $submission->id,
+            'status' => $submission->status,
+            'at' => optional($submission->submitted_at)->toAtomString(),
+        ];
+    }
+
+    usort($activities, function ($a, $b) {
+        return strcmp($b['at'] ?? '', $a['at'] ?? '');
+    });
+
+    return array_slice($activities, 0, $limit);
+}
+
+function buildMonthly(array $projectIds)
+{
+    $months = [];
+    $now = Carbon::now('Europe/Istanbul')->startOfMonth();
+    $tasklistIds = empty($projectIds)
+        ? []
+        : Tasklist::whereIn('project_id', $projectIds)->pluck('id')->all();
+
+    for ($i = 5; $i >= 0; $i--) {
+        $start = $now->copy()->subMonths($i);
+        $end = $start->copy()->endOfMonth();
+
+        $commCount = 0;
+        $taskCount = 0;
+
+        if (!empty($projectIds)) {
+            $commCount = Communication::whereIn('project_id', $projectIds)
+                ->whereBetween('communicated_at', [$start, $end])
+                ->count();
+
+            $taskCount = Task::whereIn('tasklist_id', $tasklistIds)
+                ->whereBetween('updated_at', [$start, $end])
+                ->count();
+        }
+
+        $months[] = [
+            'month' => $start->format('Y-m'),
+            'communications' => $commCount,
+            'tasks' => $taskCount,
+        ];
+    }
+
+    return $months;
+}
+
+function buildWidgets($user, array $projectIds)
+{
+    $today = Carbon::today();
+    $now = Carbon::now();
+    $isManagement = $this['api']->alterApiUserIsManagement($user);
+
+    $travelCount = 0;
+    $meetingCount = 0;
+    if (class_exists(Event::class)) {
+        $todayEvents = Event::whereDate('start_at', '<=', $today)
+            ->where(function ($q) use ($today) {
+                $q->whereNull('end_at')->orWhereDate('end_at', '>=', $today);
+            })
+            ->get();
+        $travelCount = $todayEvents->filter(function ($event) {
+            $title = mb_strtolower((string) $event->title);
+            return (int) $event->layer_id === 2 || strpos($title, 'seyahat') !== false;
+        })->count();
+        $meetingCount = $todayEvents->filter(function ($event) {
+            $title = mb_strtolower((string) $event->title);
+            return strpos($title, 'toplant') !== false;
+        })->count();
+    }
+
+    $birthdayUserIds = $this['api']->alterApiSharedProjectUserIds($user);
+    $birthdays = User::whereIn('id', $birthdayUserIds)->get()->filter(function ($person) use ($today) {
+        $raw = $person->birthday ?? null;
+        if (!$raw && is_array($person->data)) {
+            foreach ($person->data as $row) {
+                if (is_array($row) && ($row['key'] ?? '') === 'birthday') {
+                    $raw = $row['value'] ?? null;
+                    break;
+                }
+            }
+        }
+        if (!$raw) {
+            return false;
+        }
+        try {
+            return Carbon::parse($raw)->isBirthday($today);
+        } catch (\Exception $e) {
+            return false;
+        }
+    })->map(function ($person) {
+        return $this['api']->alterApiFormatUserBrief($person);
+    })->values();
+
+    $taskQuery = Task::with(['user', 'tasklist.project'])
+        ->whereNull('completed_at')
+        ->whereNull('cancelled_at');
+
+    if (!$isManagement) {
+        $taskQuery->where('user_id', $user->id);
+    } elseif (!empty($projectIds)) {
+        $tasklistIds = Tasklist::whereIn('project_id', $projectIds)->pluck('id');
+        $taskQuery->where(function ($inner) use ($user, $tasklistIds) {
+            $inner->where('user_id', $user->id)
+                ->orWhereNull('tasklist_id')
+                ->orWhereIn('tasklist_id', $tasklistIds);
+        });
+    } else {
+        $taskQuery->where(function ($inner) use ($user) {
+            $inner->where('user_id', $user->id)->orWhereNull('tasklist_id');
+        });
+    }
+
+    $overdue = (clone $taskQuery)
+        ->whereNotNull('deadline_at')
+        ->where('deadline_at', '<', $now)
+        ->orderBy('deadline_at')
+        ->limit(20)
+        ->get()
+        ->map(function ($task) {
+            return $this['api']->alterApiFormatTask($task);
+        })
+        ->values();
+
+    $upcoming = Task::with(['user', 'tasklist.project'])
+        ->where('user_id', $user->id)
+        ->whereNull('completed_at')
+        ->whereNull('cancelled_at')
+        ->whereNotNull('deadline_at')
+        ->where('deadline_at', '>=', $now)
+        ->orderBy('deadline_at')
+        ->limit(5)
+        ->get()
+        ->map(function ($task) {
+            return $this['api']->alterApiFormatTask($task);
+        })
+        ->values();
+
+    $activeTasklists = 0;
+    if (!empty($projectIds)) {
+        $activeTasklists = Tasklist::whereIn('project_id', $projectIds)
+            ->where(function ($q) {
+                $q->whereNull('status')->orWhereIn('status', ['active', 'open', 'ongoing']);
+            })
+            ->count();
+    }
+
+    $pendingApprovals = collect();
+    $approverFormIds = Approver::where('type', 'user')->where('user_id', $user->id)->pluck('form_id');
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    if (!empty($groupIds)) {
+        $approverFormIds = $approverFormIds->merge(
+            Approver::where('type', 'group')->whereIn('group_id', $groupIds)->pluck('form_id')
+        );
+    }
+    $approverFormIds = $approverFormIds->unique()->filter();
+    if ($approverFormIds->isNotEmpty()) {
+        $pendingApprovals = Submission::with(['form', 'user'])
+            ->whereIn('form_id', $approverFormIds)
+            ->where('status', 'pending')
+            ->orderByDesc('submitted_at')
+            ->limit(8)
+            ->get()
+            ->map(function ($submission) {
+                return [
+                    'id' => $submission->id,
+                    'form_title' => $submission->form ? $submission->form->title : '',
+                    'user_name' => $submission->user
+                        ? trim($submission->user->first_name . ' ' . $submission->user->last_name)
+                        : '',
+                    'submitted_at' => optional($submission->submitted_at)->toAtomString(),
+                ];
+            })
+            ->values();
+    }
+
+    $managementAssigned = [];
+    $managementCreated = [];
+    if ($isManagement) {
+        $managementCreated = Task::with('user')
+            ->whereNull('tasklist_id')
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get()
+            ->map(function ($task) {
+                return $this['api']->alterApiFormatTask($task);
+            })
+            ->values();
+    }
+    $managementAssigned = Task::with('user')
+        ->whereNull('tasklist_id')
+        ->where('user_id', $user->id)
+        ->orderByDesc('id')
+        ->get()
+        ->map(function ($task) {
+            return $this['api']->alterApiFormatTask($task);
+        })
+        ->values();
+
+    return [
+        'is_management' => $isManagement,
+        'today' => [
+            'travel_count' => $travelCount,
+            'meeting_count' => $meetingCount,
+            'birthdays' => $birthdays,
+        ],
+        'work_program' => [
+            'overdue_tasks' => $overdue,
+            'overdue_count' => $overdue->count(),
+            'active_tasklists' => $activeTasklists,
+        ],
+        'upcoming_tasks' => $upcoming,
+        'pending_approvals' => $pendingApprovals,
+        'profile' => $this['api']->alterApiFormatUserBrief($user),
+        'management_tasks' => $managementCreated,
+        'assigned_management_tasks' => $managementAssigned,
+    ];
+}
+?>
+==

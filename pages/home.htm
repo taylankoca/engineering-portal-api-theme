@@ -1,0 +1,22 @@
+title = "Engineering Portal API"
+url = "/"
+layout = "api"
+is_hidden = 0
+==
+<?php
+function onStart()
+{
+    $this['api']->alterApiCors('GET, OPTIONS');
+
+    if (Request::method() === 'OPTIONS') {
+        return Response::make('', 204);
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'name' => 'Engineering Portal API',
+        'version' => $this['api']->alterApiVersion()
+    ]);
+}
+?>
+==

@@ -1,0 +1,251 @@
+title = "API Units"
+url = "/api/units/:id?/:resource?/:resource_id?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\UserManager\Models\Unit;
+use Livstag\UserManager\Models\User;
+use Illuminate\Support\Str;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PUT, PATCH, DELETE, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $method = Request::method();
+    $rawId = trim((string) $this->param('id'));
+    $resource = strtolower(trim((string) $this->param('resource')));
+    $resourceId = trim((string) $this->param('resource_id'));
+
+    if ($rawId === '') {
+        return $this->handleCollection($user, $method);
+    }
+
+    if (!ctype_digit($rawId)) {
+        return $this['api']->alterApiError('Geçersiz birim kimliği', 404);
+    }
+
+    if ($resource === 'members') {
+        return $this->handleMembers($user, (int) $rawId, $method, $resourceId);
+    }
+
+    if ($resource !== '') {
+        return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+    }
+
+    return $this->handleUnit($user, (int) $rawId, $method);
+}
+
+function handleCollection($user, $method)
+{
+    if ($method === 'GET') {
+        $units = Unit::with('users')->get()->map(function ($unit) {
+            return $this->formatUnit($unit);
+        });
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'can_manage' => $this['api']->alterApiUserIsManagement($user),
+            'units' => $units,
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserIsManagement($user)) {
+        return $this['api']->alterApiError('Bu işlem için yönetici yetkisi gereklidir', 403);
+    }
+
+    if ($method === 'POST') {
+        $payload = json_decode(Request::getContent(), true);
+        if (!is_array($payload)) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        $name = trim((string) ($payload['name'] ?? ''));
+        if ($name === '') {
+            return $this['api']->alterApiError('name alanı gereklidir', 422);
+        }
+
+        $unit = new Unit();
+        $unit->name = $name;
+        $unit->slug = $payload['slug'] ?? Str::slug($name);
+        $unit->parent_id = $payload['parent_id'] ?? null;
+        $unit->save();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'unit' => $this->formatUnit($unit->fresh('users')),
+            'message' => 'Birim oluşturuldu',
+        ], 201);
+    }
+
+    // Kimliği gövdede/sorguda taşıyan eski çağrılar için geriye dönük destek
+    if ($method === 'PUT' || $method === 'PATCH') {
+        $payload = json_decode(Request::getContent(), true);
+        if (!is_array($payload)) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        return $this->updateUnit((int) ($payload['id'] ?? Request::get('id') ?? 0), $payload);
+    }
+
+    if ($method === 'DELETE') {
+        $payload = json_decode(Request::getContent(), true);
+        $unitId = (int) (Request::get('id') ?: (is_array($payload) ? ($payload['id'] ?? 0) : 0));
+
+        return $this->deleteUnit($unitId);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function handleUnit($user, $unitId, $method)
+{
+    if ($method === 'GET') {
+        $unit = Unit::with('users')->find($unitId);
+        if (!$unit) {
+            return $this['api']->alterApiError('Birim bulunamadı', 404);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'unit' => $this->formatUnit($unit),
+        ]);
+    }
+
+    if (!$this['api']->alterApiUserIsManagement($user)) {
+        return $this['api']->alterApiError('Bu işlem için yönetici yetkisi gereklidir', 403);
+    }
+
+    if ($method === 'PUT' || $method === 'PATCH') {
+        $payload = json_decode(Request::getContent(), true);
+        if (!is_array($payload)) {
+            return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+        }
+
+        return $this->updateUnit($unitId, $payload);
+    }
+
+    if ($method === 'DELETE') {
+        return $this->deleteUnit($unitId);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function handleMembers($user, $unitId, $method, $targetUserId)
+{
+    if (!$this['api']->alterApiUserIsManagement($user)) {
+        return $this['api']->alterApiError('Bu işlem için yönetici yetkisi gereklidir', 403);
+    }
+
+    $unit = Unit::find($unitId);
+    if (!$unit) {
+        return $this['api']->alterApiError('Birim bulunamadı', 404);
+    }
+
+    if ($method === 'POST' && $targetUserId === '') {
+        $payload = $this['api']->alterApiParsePayload();
+        $newMemberId = (int) ($payload['user_id'] ?? 0);
+
+        if (!User::find($newMemberId)) {
+            return $this['api']->alterApiError('Geçerli user_id gereklidir', 422);
+        }
+
+        $role = (string) ($payload['role'] ?? 'member');
+        if (!$unit->users()->where('livstag_usermanager_users.id', $newMemberId)->exists()) {
+            $unit->users()->attach($newMemberId, ['role' => $role]);
+        }
+
+        $unit->load('users');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'unit' => $this->formatUnit($unit),
+            'message' => 'Kullanıcı birime eklendi',
+        ], 201);
+    }
+
+    if ($method === 'DELETE' && $targetUserId !== '') {
+        if (!ctype_digit($targetUserId)) {
+            return $this['api']->alterApiError('Geçersiz kullanıcı kimliği', 404);
+        }
+
+        $unit->users()->detach((int) $targetUserId);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Kullanıcı birimden kaldırıldı',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function updateUnit($unitId, array $payload)
+{
+    $unit = Unit::find($unitId);
+    if (!$unit) {
+        return $this['api']->alterApiError('Birim bulunamadı', 404);
+    }
+
+    if (array_key_exists('name', $payload)) {
+        $unit->name = $payload['name'];
+    }
+
+    if (array_key_exists('slug', $payload)) {
+        $unit->slug = $payload['slug'];
+    } elseif (array_key_exists('name', $payload)) {
+        $unit->slug = Str::slug($payload['name']);
+    }
+
+    if (array_key_exists('parent_id', $payload)) {
+        $unit->parent_id = $payload['parent_id'];
+    }
+
+    $unit->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'unit' => $this->formatUnit($unit->fresh('users')),
+        'message' => 'Birim güncellendi',
+    ]);
+}
+
+function deleteUnit($unitId)
+{
+    $unit = Unit::find($unitId);
+    if (!$unit) {
+        return $this['api']->alterApiError('Birim bulunamadı', 404);
+    }
+
+    $unit->delete();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Birim silindi',
+    ]);
+}
+
+function formatUnit($unit)
+{
+    $unit->makeHidden(['data']);
+    $unit->users->each(function ($unitUser) {
+        $unitUser->makeHidden(['password', 'data']);
+    });
+    $unit->users = $unit->users
+        ->sortBy(function ($unitUser) {
+            return $unitUser->new_id === null ? PHP_INT_MAX : $unitUser->new_id;
+        })
+        ->values();
+
+    return $unit;
+}
+?>
+==

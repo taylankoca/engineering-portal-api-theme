@@ -1,0 +1,3314 @@
+description = "Engineering Portal API — shared helpers (October CMS 1.x layout)"
+==
+<?php
+use Livstag\UserManager\Models\User;
+use Lcobucci\JWT\Configuration;
+use Lcobucci\JWT\Signer\Hmac\Sha256;
+use Lcobucci\JWT\Signer\Key\InMemory;
+use Lcobucci\JWT\Validation\Constraint\SignedWith;
+
+function alterApiCors($methods)
+{
+    header('Access-Control-Allow-Origin: *');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization');
+    header('Access-Control-Allow-Methods: ' . $methods);
+    header('Content-Type: application/json');
+}
+
+function alterApiPreflight($methods)
+{
+    $this->alterApiCors($methods);
+
+    if (Request::method() === 'OPTIONS') {
+        return Response::make('', 204);
+    }
+
+    return null;
+}
+
+function alterApiJson($payload, $status = 200)
+{
+    return response()->json($payload, $status);
+}
+
+function alterApiError($message, $status = 400, array $extra = [])
+{
+    return $this->alterApiJson(array_merge(['message' => $message], $extra), $status);
+}
+
+function alterApiRequestLocale()
+{
+    $locale = strtolower(trim((string) Request::header('X-Locale')));
+    if ($locale === '') {
+        $accept = strtolower((string) Request::header('Accept-Language'));
+        if (strpos($accept, 'en') === 0) {
+            $locale = 'en';
+        } elseif (strpos($accept, 'ru') === 0) {
+            $locale = 'ru';
+        } elseif (strpos($accept, 'ur') === 0) {
+            $locale = 'ur';
+        } else {
+            $locale = 'tr';
+        }
+    }
+
+    if (strpos($locale, 'en') === 0) {
+        return 'en';
+    }
+    if (strpos($locale, 'ru') === 0) {
+        return 'ru';
+    }
+    if (strpos($locale, 'ur') === 0) {
+        return 'ur';
+    }
+
+    return 'tr';
+}
+
+function alterApiApplyLocale()
+{
+    $locale = $this->alterApiRequestLocale();
+    if (class_exists('\RainLab\Translate\Classes\Translator')) {
+        try {
+            \RainLab\Translate\Classes\Translator::instance()->setLocale($locale);
+        } catch (\Exception $e) {
+        }
+    }
+
+    return $locale;
+}
+
+function alterApiUseSourceLocale()
+{
+    if (!class_exists('\RainLab\Translate\Classes\Translator')) {
+        return null;
+    }
+
+    try {
+        $translator = \RainLab\Translate\Classes\Translator::instance();
+        $previous = $translator->getLocale();
+        $translator->setLocale('tr');
+        return $previous;
+    } catch (\Exception $e) {
+        return null;
+    }
+}
+
+function alterApiRestoreLocale($locale)
+{
+    if (!$locale || !class_exists('\RainLab\Translate\Classes\Translator')) {
+        return;
+    }
+
+    try {
+        \RainLab\Translate\Classes\Translator::instance()->setLocale($locale);
+    } catch (\Exception $e) {
+    }
+}
+
+function alterApiVersion()
+{
+    return '3.3.0';
+}
+
+function alterApiBearerToken()
+{
+    $authHeader = Request::header('Authorization');
+
+    if (!$authHeader) {
+        $authHeader = $_SERVER['HTTP_AUTHORIZATION'] ?? null;
+    }
+
+    if (!$authHeader && isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+        $authHeader = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+    }
+
+    if (!$authHeader && function_exists('apache_request_headers')) {
+        $headers = apache_request_headers();
+        $authHeader = $headers['Authorization'] ?? $headers['authorization'] ?? null;
+    }
+
+    if (!$authHeader || strpos($authHeader, 'Bearer ') !== 0) {
+        return null;
+    }
+
+    return substr($authHeader, 7);
+}
+
+function alterApiDefaultJwtSecret()
+{
+    return 'ChangeThisToARandomSecretKeyForJWTAuthentication2024AlterManager';
+}
+
+function alterApiEnsureJwtSecretConfigured()
+{
+    $secret = config('jwt.secret', $this->alterApiDefaultJwtSecret());
+
+    if ($secret === $this->alterApiDefaultJwtSecret() && in_array(config('app.env'), ['production', 'staging'], true)) {
+        return $this->alterApiError('Sunucu yapılandırması eksik (JWT secret)', 503);
+    }
+
+    return null;
+}
+
+function alterApiJwtConfig()
+{
+    $secret = config('jwt.secret', $this->alterApiDefaultJwtSecret());
+
+    return Configuration::forSymmetricSigner(
+        new Sha256(),
+        InMemory::plainText($secret)
+    );
+}
+
+function alterApiIssueToken($user)
+{
+    if ($response = $this->alterApiEnsureJwtSecretConfigured()) {
+        return $response;
+    }
+
+    $ttl = (int) config('jwt.ttl', 60);
+    $now = new \DateTimeImmutable();
+    $expiresAt = $now->modify('+' . $ttl . ' minutes');
+    $config = $this->alterApiJwtConfig();
+
+    $token = $config->builder()
+        ->issuedBy(config('app.url', 'https://engineering-portal-api.livstag.com'))
+        ->issuedAt($now)
+        ->expiresAt($expiresAt)
+        ->relatedTo((string) $user->id)
+        ->withClaim('email', $user->email)
+        ->getToken($config->signer(), $config->signingKey());
+
+    return [
+        'access_token' => $token->toString(),
+        'token_type' => 'Bearer',
+        'expires_in' => $ttl * 60,
+    ];
+}
+
+function alterApiLoginResponse($user)
+{
+    $token = $this->alterApiIssueToken($user);
+
+    if ($token instanceof \Illuminate\Http\JsonResponse) {
+        return $token;
+    }
+
+    return $this->alterApiJson([
+        'success' => true,
+        'access_token' => $token['access_token'],
+        'token_type' => $token['token_type'],
+        'expires_in' => $token['expires_in'],
+        'user' => $user->makeHidden(['password', 'data']),
+    ]);
+}
+
+function alterApiAuthenticate(array $options = [])
+{
+    if ($response = $this->alterApiEnsureJwtSecretConfigured()) {
+        return $response;
+    }
+
+    $tokenString = $this->alterApiBearerToken();
+
+    if (!$tokenString) {
+        return $this->alterApiError('Token gerekli', 401);
+    }
+
+    try {
+        $config = $this->alterApiJwtConfig();
+        $token = $config->parser()->parse($tokenString);
+        $constraint = new SignedWith($config->signer(), $config->signingKey());
+
+        if (!$config->validator()->validate($token, $constraint)) {
+            return $this->alterApiError('Token imzası geçersiz', 401);
+        }
+
+        if ($token->isExpired(new \DateTimeImmutable())) {
+            return $this->alterApiError('Token süresi dolmuş', 401);
+        }
+
+        $userId = $token->claims()->get('sub');
+        $query = User::query();
+
+        if (!empty($options['with'])) {
+            $query->with($options['with']);
+        }
+
+        $user = $query->find($userId);
+
+        if (!$user) {
+            return $this->alterApiError('Kullanıcı bulunamadı', 401);
+        }
+
+        return $user;
+    } catch (\Exception $e) {
+        return $this->alterApiError('Token doğrulanamadı: ' . $e->getMessage(), 401);
+    }
+}
+
+function alterApiUserProjectIds($user)
+{
+    if ($this->alterApiUserSeesAllProjects($user)) {
+        return \Livstag\ProjectManager\Models\Project::query()
+            ->pluck('id')
+            ->map(function ($id) {
+                return (int) $id;
+            })
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    return \Livstag\ProjectManager\Models\Member::query()
+        ->where('user_id', $user->id)
+        ->whereNull('deleted_at')
+        ->pluck('project_id')
+        ->unique()
+        ->values()
+        ->all();
+}
+
+function alterApiUserCanAccessProject($user, $projectId)
+{
+    if ($this->alterApiUserSeesAllProjects($user)) {
+        return \Livstag\ProjectManager\Models\Project::query()
+            ->where('id', (int) $projectId)
+            ->exists();
+    }
+
+    return in_array((int) $projectId, $this->alterApiUserProjectIds($user), true);
+}
+
+function alterApiUserIsProjectAdmin($user, $projectId)
+{
+    return \Livstag\ProjectManager\Models\Member::query()
+        ->where('project_id', (int) $projectId)
+        ->where('user_id', $user->id)
+        ->where('role', 'admin')
+        ->whereNull('deleted_at')
+        ->exists();
+}
+
+function alterApiUserIsManagement($user)
+{
+    if (!$user) {
+        return false;
+    }
+
+    $relation = strtoupper(trim((string) ($user->relation ?? '')));
+    if (in_array($relation, ['ADMIN', 'YONETICI', 'YÖNETICI'], true)) {
+        return true;
+    }
+
+    if ($this->alterApiUserIsOrgAdmin($user)) {
+        return true;
+    }
+
+    if (!$user->relationLoaded('groups')) {
+        $user->load('groups');
+    }
+
+    foreach ($user->groups as $group) {
+        if ($this->alterApiGroupIsManagement($group)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiNormalizeGroupLabel($value)
+{
+    $value = trim((string) $value);
+    if ($value === '') {
+        return '';
+    }
+
+    if (class_exists('Normalizer')) {
+        $decomposed = \Normalizer::normalize($value, \Normalizer::FORM_D);
+        if (is_string($decomposed)) {
+            $value = $decomposed;
+        }
+    }
+
+    $value = preg_replace('/\p{Mn}/u', '', $value);
+    $value = mb_strtolower($value, 'UTF-8');
+
+    return str_replace('ı', 'i', $value);
+}
+
+function alterApiGroupIsManagement($group)
+{
+    if (!$group) {
+        return false;
+    }
+
+    $name = $this->alterApiNormalizeGroupLabel($group->name ?? '');
+    $slug = $this->alterApiNormalizeGroupLabel($group->slug ?? '');
+
+    return $slug === 'yonetim' || in_array($name, ['yonetim', 'management'], true);
+}
+
+function alterApiUserInManagementGroup($user)
+{
+    if (!$user) {
+        return false;
+    }
+
+    if (!$user->relationLoaded('groups')) {
+        $user->load('groups');
+    }
+
+    foreach ($user->groups as $group) {
+        if ($this->alterApiGroupIsManagement($group)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiUserSeesAllProjects($user)
+{
+    if (!$user) {
+        return false;
+    }
+
+    if (!$user->relationLoaded('groups')) {
+        $user->load('groups');
+    }
+
+    foreach ($user->groups as $group) {
+        if ((int) $group->id === 8001 || $this->alterApiGroupIsManagement($group)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiUserCanMaintainRecords($user)
+{
+    if ($this->alterApiUserSeesAllProjects($user)) {
+        return true;
+    }
+
+    if (!$user) {
+        return false;
+    }
+
+    if (!$user->relationLoaded('groups')) {
+        $user->load('groups');
+    }
+
+    foreach ($user->groups as $group) {
+        if ((int) $group->id === 8007) {
+            return true;
+        }
+
+        $slug = $this->alterApiNormalizeGroupLabel($group->slug ?? '');
+        $name = $this->alterApiNormalizeGroupLabel($group->name ?? '');
+        if ($slug === 'bilgi-teknolojileri' || in_array($name, ['bilgi teknolojileri', 'bilgi islem'], true)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiUserCanViewInventories($user)
+{
+    if (!$user) {
+        return false;
+    }
+
+    if (!$user->relationLoaded('permissions')) {
+        $user->load('permissions');
+    }
+
+    foreach (['manage_inventory', 'view_inventory'] as $code) {
+        if ($user->hasPermission($code)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiFormatUserBasic($user)
+{
+    if (!$user) {
+        return null;
+    }
+
+    return [
+        'id' => (int) $user->id,
+        'first_name' => $user->first_name,
+        'last_name' => $user->last_name,
+        'email' => $user->email,
+        'phone' => $user->phone,
+        'extension' => $user->extension,
+        'title' => $user->title,
+        'location' => $user->location,
+        'is_active' => (int) ($user->is_active ?? 1),
+        'photo_url' => $this->alterApiFileUrl($user->photo ?? null),
+    ];
+}
+
+function alterApiUserIsOrgAdmin($user)
+{
+    if (!$user->relationLoaded('permissions')) {
+        $user->load('permissions');
+    }
+
+    foreach (['admin', 'manage_units', 'org_admin'] as $code) {
+        if ($user->hasPermission($code)) {
+            return true;
+        }
+    }
+
+    if (!$user->relationLoaded('units')) {
+        $user->load('units');
+    }
+
+    foreach ($user->units as $unit) {
+        if (($unit->pivot->role ?? null) === 'admin') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiSharedProjectUserIds($user)
+{
+    $projectIds = $this->alterApiUserProjectIds($user);
+
+    if (empty($projectIds)) {
+        return [(int) $user->id];
+    }
+
+    return \Livstag\ProjectManager\Models\Member::query()
+        ->whereIn('project_id', $projectIds)
+        ->whereNull('deleted_at')
+        ->pluck('user_id')
+        ->push($user->id)
+        ->unique()
+        ->values()
+        ->all();
+}
+
+function alterApiScopeActiveUsers($query)
+{
+    return $query->where(function ($inner) {
+        $inner->where('is_active', 1)->orWhereNull('is_active');
+    });
+}
+
+function alterApiUserCanViewPrivateContent($user, $projectId)
+{
+    if ($this->alterApiUserSeesAllProjects($user)) {
+        return true;
+    }
+
+    return $this->alterApiUserIsProjectAdmin($user, $projectId);
+}
+
+function alterApiCommunicationVisibleToUser($user, $communication)
+{
+    if (empty($communication->is_private)) {
+        return true;
+    }
+
+    return $this->alterApiUserCanViewPrivateContent($user, $communication->project_id);
+}
+
+function alterApiFileIsGeneral($fileModel)
+{
+    return empty($fileModel->project_id);
+}
+
+function alterApiFileVisibleToUser($user, $fileModel)
+{
+    if ($this->alterApiFileIsGeneral($fileModel)) {
+        if (empty($fileModel->is_private)) {
+            return true;
+        }
+
+        if ($this->alterApiUserInManagementGroup($user)) {
+            return true;
+        }
+
+        return !empty($fileModel->user_id) && (int) $fileModel->user_id === (int) $user->id;
+    }
+
+    if (empty($fileModel->is_private)) {
+        return true;
+    }
+
+    return $this->alterApiUserCanViewPrivateContent($user, $fileModel->project_id);
+}
+
+function alterApiSanitizeUser($user)
+{
+    if (!$user) {
+        return null;
+    }
+
+    return $user->makeHidden(['password', 'data']);
+}
+
+function alterApiFileUrl($file)
+{
+    if (!$file) {
+        return null;
+    }
+
+    try {
+        return $file->getPath();
+    } catch (\Exception $e) {
+        return $file->path ?? null;
+    }
+}
+
+function alterApiFormatFileMeta($file)
+{
+    if (!$file) {
+        return null;
+    }
+
+    $name = $file->file_name ?: basename((string) ($file->fileName ?? 'dosya'));
+    if ($name === '') {
+        $name = 'dosya';
+    }
+    $extension = $file->extension ?: pathinfo($name, PATHINFO_EXTENSION);
+
+    return [
+        'available' => true,
+        'name' => $name,
+        'extension' => $extension ? strtoupper((string) $extension) : null,
+    ];
+}
+
+function alterApiDownloadHeaders()
+{
+    return [
+        'Cache-Control' => 'no-store, private',
+        'X-Content-Type-Options' => 'nosniff',
+        'X-Robots-Tag' => 'noindex, nofollow',
+        'Access-Control-Allow-Origin' => '*',
+        'Access-Control-Expose-Headers' => 'Content-Disposition',
+    ];
+}
+
+function alterApiLocalPathFromPublicUrl($url)
+{
+    if (!$url || !is_string($url)) {
+        return null;
+    }
+
+    $path = parse_url($url, PHP_URL_PATH);
+    if (!$path) {
+        $path = $url;
+    }
+    $path = str_replace('\\', '/', $path);
+
+    $marker = '/storage/app/';
+    $pos = strpos($path, $marker);
+    if ($pos !== false) {
+        $relative = ltrim(substr($path, $pos + strlen($marker)), '/');
+        $full = storage_path('app/' . $relative);
+        if (is_file($full)) {
+            return $full;
+        }
+    }
+
+    $public = public_path(ltrim($path, '/'));
+    if (is_file($public)) {
+        return $public;
+    }
+
+    return null;
+}
+
+function alterApiStreamLocalFile($path, $name)
+{
+    if (!$path || !is_file($path)) {
+        return $this->alterApiError('Dosya içeriği bulunamadı', 404);
+    }
+
+    return Response::download($path, $name, $this->alterApiDownloadHeaders());
+}
+
+function alterApiDownloadAttachedFile($file)
+{
+    if (!$file) {
+        return $this->alterApiError('Dosya bulunamadı', 404);
+    }
+
+    $name = $file->file_name ?: basename((string) ($file->fileName ?? 'dosya'));
+
+    try {
+        $local = $file->getLocalPath();
+        if ($local && is_file($local)) {
+            return $this->alterApiStreamLocalFile($local, $name);
+        }
+    } catch (\Exception $e) {
+        // Fall through to a server-side path resolve. Never redirect the client.
+    }
+
+    $resolved = null;
+    try {
+        $resolved = $this->alterApiLocalPathFromPublicUrl($file->getPath());
+    } catch (\Exception $e) {
+        $resolved = $this->alterApiLocalPathFromPublicUrl($file->path ?? null);
+    }
+
+    if ($resolved) {
+        return $this->alterApiStreamLocalFile($resolved, $name);
+    }
+
+    return $this->alterApiError('Dosya içeriği bulunamadı', 404);
+}
+
+function alterApiDownloadCommunication($communication)
+{
+    $communication->loadMissing(['file', 'attachments']);
+    $attachment = Request::get('attachment');
+
+    if ($attachment !== null && $attachment !== '') {
+        $index = (int) $attachment;
+        $file = $communication->attachments[$index] ?? null;
+        return $this->alterApiDownloadAttachedFile($file);
+    }
+
+    if ($communication->file) {
+        return $this->alterApiDownloadAttachedFile($communication->file);
+    }
+
+    if ($communication->attachments && $communication->attachments->count() > 0) {
+        return $this->alterApiDownloadAttachedFile($communication->attachments->first());
+    }
+
+    return $this->alterApiError('Bu yazışmaya ait indirilecek dosya yok', 404);
+}
+
+function alterApiFormatCommunication($communication)
+{
+    $communication->loadMissing(['file', 'attachments', 'project']);
+
+    $data = $communication->makeHidden(['data', 'file', 'attachments'])->toArray();
+    $letterFile = $this->alterApiFormatFileMeta($communication->file);
+    $attachmentFiles = [];
+
+    if ($communication->attachments) {
+        foreach ($communication->attachments as $attachment) {
+            $meta = $this->alterApiFormatFileMeta($attachment);
+            if ($meta) {
+                $attachmentFiles[] = $meta;
+            }
+        }
+    }
+
+    $data['letter_file'] = $letterFile;
+    $data['file_url'] = null;
+    $data['download_url'] = null;
+    $data['attachment_files'] = $attachmentFiles;
+    $data['attachment_urls'] = [];
+
+    if ($communication->project) {
+        $data['project'] = $communication->project->only(['id', 'name', 'slug', 'status']);
+    }
+
+    return $data;
+}
+
+function alterApiFormatProject($project, $includeCommunications = false, $user = null)
+{
+    $project->makeHidden(['data']);
+    $data = $project->toArray();
+    $data['parsed_data'] = $project->parsed_data;
+
+    if ($project->relationLoaded('members')) {
+        $data['members'] = $project->members->map(function ($member) {
+            $member->makeHidden(['data']);
+            $row = $member->toArray();
+            if ($member->user) {
+                $row['user'] = $this->alterApiSanitizeUser($member->user)->toArray();
+            }
+            return $row;
+        })->all();
+    }
+
+    if ($project->relationLoaded('comments')) {
+        $data['comments'] = $project->comments->map(function ($comment) {
+            return $this->alterApiFormatProjectComment($comment);
+        })->all();
+    }
+
+    if ($project->relationLoaded('worklogs')) {
+        $logs = $project->worklogs;
+        if ($user && !$this->alterApiUserIsProjectAdmin($user, $project->id) && !$this->alterApiUserSeesAllProjects($user)) {
+            $viewerId = (int) $user->id;
+            $logs = $logs->filter(function ($log) use ($viewerId) {
+                return (int) $log->user_id === $viewerId;
+            })->values();
+        }
+        $data['worklogs'] = $logs->map(function ($log) {
+            return $this->alterApiFormatWorklog($log);
+        })->values()->all();
+    }
+
+    if ($project->relationLoaded('history')) {
+        $data['history'] = $project->history->map(function ($item) {
+            return $this->alterApiFormatProjectHistory($item);
+        })->all();
+    }
+
+    if ($project->relationLoaded('tasklists')) {
+        $nestedTasks = [];
+        foreach ($project->tasklists as $tasklist) {
+            if ($tasklist->relationLoaded('tasks')) {
+                foreach ($tasklist->tasks as $task) {
+                    $nestedTasks[] = $task;
+                }
+            }
+        }
+        $this->alterApiAttachTaskCommentCounts($nestedTasks);
+
+        $data['tasklists'] = $project->tasklists->map(function ($tasklist) {
+            return $this->alterApiFormatTasklist($tasklist, $tasklist->relationLoaded('tasks'));
+        })->all();
+    }
+
+    if ($project->relationLoaded('files')) {
+        $files = $project->files;
+
+        if ($user) {
+            $files = $files->filter(function ($fileModel) use ($user) {
+                return $this->alterApiFileVisibleToUser($user, $fileModel);
+            });
+        }
+
+        $data['files'] = $files->map(function ($fileModel) {
+            return $this->alterApiFormatPortalFile($fileModel);
+        })->values()->all();
+    }
+
+    unset($data['project_subcontractors'], $data['projectSubcontractors']);
+
+    if ($project->relationLoaded('projectSubcontractors')) {
+        $data['subcontractors'] = $project->projectSubcontractors->map(function ($link) {
+            return $this->alterApiFormatAssignedSubcontractor($link);
+        })->values()->all();
+    }
+
+    if ($includeCommunications && $project->relationLoaded('communications')) {
+        $communications = $project->communications;
+
+        if ($user) {
+            $communications = $communications->filter(function ($communication) use ($user) {
+                return $this->alterApiCommunicationVisibleToUser($user, $communication);
+            });
+        }
+
+        $data['communications'] = $communications->map(function ($communication) {
+            return $this->alterApiFormatCommunication($communication);
+        })->all();
+    }
+
+    return $data;
+}
+
+function alterApiParsePayload($allowMultipart = false)
+{
+    $contentType = Request::header('Content-Type', '');
+
+    if ($allowMultipart && (
+        strpos($contentType, 'multipart/form-data') !== false
+        || strpos($contentType, 'application/x-www-form-urlencoded') !== false
+    )) {
+        return Input::all();
+    }
+
+    $payload = json_decode(Request::getContent(), true);
+    if (is_array($payload)) {
+        return $payload;
+    }
+
+    $fallback = Input::all();
+
+    return is_array($fallback) ? $fallback : [];
+}
+
+function alterApiFormatInventory($inventory, $owner = null)
+{
+    if (!$inventory) {
+        return null;
+    }
+
+    $data = $inventory->toArray();
+    $data['photo_url'] = $this->alterApiFileUrl($inventory->photo);
+
+    if ($owner) {
+        $data['user'] = [
+            'id' => (int) $owner->id,
+            'first_name' => $owner->first_name,
+            'last_name' => $owner->last_name,
+            'location' => $owner->location,
+        ];
+        $data['location'] = $owner->location ?: null;
+    }
+
+    return $data;
+}
+
+function alterApiFormatSubcontractor($subcontractor, $includeProjects = false, $projectCount = null)
+{
+    if (!$subcontractor) {
+        return null;
+    }
+
+    $data = $subcontractor->toArray();
+    unset($data['pivot'], $data['projects'], $data['project_links'], $data['projectLinks']);
+
+    if ($includeProjects) {
+        $links = \Livstag\ProjectManager\Models\ProjectSubcontractor::with('project')
+            ->where('subcontractor_id', $subcontractor->id)
+            ->orderBy('created_at', 'desc')
+            ->get();
+
+        $data['projects'] = $links->map(function ($link) {
+            $project = $link->project;
+            return [
+                'id' => $project ? (int) $project->id : (int) $link->project_id,
+                'name' => $project ? $project->name : null,
+                'short_name' => $project ? $project->short_name : null,
+                'assignment_id' => (int) $link->id,
+                'assigned_at' => $link->created_at ? (string) $link->created_at : null,
+            ];
+        })->values()->all();
+        $data['project_count'] = count($data['projects']);
+    } elseif ($projectCount !== null) {
+        $data['project_count'] = (int) $projectCount;
+    }
+
+    return $data;
+}
+
+function alterApiFormatAssignedSubcontractor($link)
+{
+    if (!$link) {
+        return null;
+    }
+
+    $data = $this->alterApiFormatSubcontractor($link->subcontractor);
+    if (!is_array($data)) {
+        $data = [
+            'id' => (int) $link->subcontractor_id,
+        ];
+    }
+
+    $data['assignment_id'] = (int) $link->id;
+    $data['assigned_at'] = $link->created_at ? (string) $link->created_at : null;
+    $data['contracts'] = $this->alterApiSubcontractorContracts($link->project_id, $link->subcontractor_id);
+
+    return $data;
+}
+
+function alterApiEnsureSubcontractorContractTable()
+{
+    static $ready = false;
+    if ($ready) {
+        return;
+    }
+
+    if (!\Schema::hasTable('livstag_projectmanager_subcontractor_contracts')) {
+        \Schema::create('livstag_projectmanager_subcontractor_contracts', function ($table) {
+            $table->increments('id');
+            $table->integer('project_id')->index();
+            $table->integer('subcontractor_id')->index();
+            $table->integer('user_id')->nullable();
+            $table->text('note')->nullable();
+            $table->integer('file_id')->nullable();
+            $table->timestamps();
+            $table->timestamp('deleted_at')->nullable();
+        });
+    }
+
+    $ready = true;
+}
+
+function alterApiSubcontractorContracts($projectId, $subcontractorId)
+{
+    try {
+        $this->alterApiEnsureSubcontractorContractTable();
+    } catch (\Exception $e) {
+        return [];
+    }
+
+    $rows = \DB::table('livstag_projectmanager_subcontractor_contracts')
+        ->where('project_id', (int) $projectId)
+        ->where('subcontractor_id', (int) $subcontractorId)
+        ->whereNull('deleted_at')
+        ->orderByDesc('id')
+        ->get();
+
+    return $this->alterApiPresentSubcontractorContracts($rows);
+}
+
+function alterApiFindSubcontractorContract($id)
+{
+    $this->alterApiEnsureSubcontractorContractTable();
+    $rows = \DB::table('livstag_projectmanager_subcontractor_contracts')
+        ->where('id', (int) $id)
+        ->whereNull('deleted_at')
+        ->get();
+    $items = $this->alterApiPresentSubcontractorContracts($rows);
+
+    return $items[0] ?? null;
+}
+
+function alterApiPresentSubcontractorContracts($rows)
+{
+    $fileIds = [];
+    $userIds = [];
+    foreach ($rows as $row) {
+        if (!empty($row->file_id)) {
+            $fileIds[] = (int) $row->file_id;
+        }
+        if (!empty($row->user_id)) {
+            $userIds[] = (int) $row->user_id;
+        }
+    }
+
+    $files = empty($fileIds)
+        ? collect()
+        : \System\Models\File::whereIn('id', $fileIds)->get()->keyBy('id');
+    $users = empty($userIds)
+        ? collect()
+        : \Livstag\UserManager\Models\User::whereIn('id', array_values(array_unique($userIds)))->get()->keyBy('id');
+
+    $items = [];
+    foreach ($rows as $row) {
+        $file = $files->get((int) $row->file_id);
+        $owner = $users->get((int) $row->user_id);
+        $items[] = [
+            'id' => (int) $row->id,
+            'project_id' => (int) $row->project_id,
+            'subcontractor_id' => (int) $row->subcontractor_id,
+            'note' => $row->note,
+            'file_name' => $file ? ($file->file_name ?: 'sozlesme') : null,
+            'file_url' => null,
+            'download_url' => null,
+            'created_at' => $row->created_at ? (string) $row->created_at : null,
+            'user' => $owner ? [
+                'id' => (int) $owner->id,
+                'first_name' => $owner->first_name,
+                'last_name' => $owner->last_name,
+            ] : null,
+        ];
+    }
+
+    return $items;
+}
+
+function alterApiFormatUserBrief($user)
+{
+    if (!$user) {
+        return null;
+    }
+
+    return $this->alterApiSanitizeUser($user)->toArray();
+}
+
+function alterApiFormatProjectComment($comment)
+{
+    if (!$comment) {
+        return null;
+    }
+
+    $mentions = [];
+    if ($comment->relationLoaded('mentions')) {
+        $mentions = $comment->mentions->map(function ($mention) {
+            return [
+                'id' => (int) $mention->id,
+                'comment_id' => (int) $mention->comment_id,
+                'user_id' => $mention->user_id ? (int) $mention->user_id : null,
+                'user' => $mention->relationLoaded('user') ? $this->alterApiFormatUserBrief($mention->user) : null,
+            ];
+        })->values()->all();
+    }
+
+    return [
+        'id' => (int) $comment->id,
+        'project_id' => $comment->project_id ? (int) $comment->project_id : null,
+        'user_id' => $comment->user_id ? (int) $comment->user_id : null,
+        'comment' => $comment->comment,
+        'user' => $this->alterApiFormatUserBrief($comment->user),
+        'mentions' => $mentions,
+        'created_at' => $comment->created_at ? (string) $comment->created_at : null,
+        'updated_at' => $comment->updated_at ? (string) $comment->updated_at : null,
+    ];
+}
+
+function alterApiSyncCommentMentions($comment, $userIds)
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', (array) $userIds))));
+
+    $existing = \Livstag\ProjectManager\Models\Mention::where('comment_id', $comment->id)->get();
+    $existingIds = [];
+
+    foreach ($existing as $mention) {
+        $existingIds[] = (int) $mention->user_id;
+        if (!in_array((int) $mention->user_id, $ids, true)) {
+            $mention->delete();
+        }
+    }
+
+    foreach ($ids as $uid) {
+        if ($uid <= 0 || in_array($uid, $existingIds, true)) {
+            continue;
+        }
+        $mention = new \Livstag\ProjectManager\Models\Mention();
+        $mention->comment_id = $comment->id;
+        $mention->user_id = $uid;
+        $mention->save();
+    }
+}
+
+function alterApiFormatWorklog($log)
+{
+    if (!$log) {
+        return null;
+    }
+
+    $row = [
+        'id' => (int) $log->id,
+        'project_id' => $log->project_id ? (int) $log->project_id : null,
+        'user_id' => $log->user_id ? (int) $log->user_id : null,
+        'type' => $log->type,
+        'hours' => $log->hours !== null ? (float) $log->hours : null,
+        'description' => $log->description,
+        'worked_at' => $log->worked_at ? (string) $log->worked_at : null,
+        'user' => $this->alterApiFormatUserBrief($log->user),
+        'created_at' => $log->created_at ? (string) $log->created_at : null,
+        'updated_at' => $log->updated_at ? (string) $log->updated_at : null,
+    ];
+
+    if ($log->relationLoaded('project') && $log->project) {
+        $row['project'] = $log->project->only(['id', 'name', 'slug', 'status']);
+        $row['project_name'] = $log->project->name;
+    }
+
+    return $row;
+}
+
+function alterApiFormatCalendarLayer($layer, $color = null)
+{
+    if (!$layer) {
+        return null;
+    }
+
+    return [
+        'id' => (int) $layer->id,
+        'title' => $layer->title,
+        'slug' => $layer->slug,
+        'description' => $layer->description,
+        'color' => $color ?: '#6c757d',
+    ];
+}
+
+function alterApiFormatCalendarEvent($event, $color = null)
+{
+    if (!$event) {
+        return null;
+    }
+
+    $start = $event->start_at;
+    $end = $event->end_at ?: $event->start_at;
+
+    return [
+        'id' => (int) $event->id,
+        'layer_id' => $event->layer_id ? (int) $event->layer_id : null,
+        'title' => $event->title,
+        'start' => $start ? (string) $start : null,
+        'end' => $end ? (string) $end : null,
+        'start_at' => $start ? (string) $start : null,
+        'end_at' => $end ? (string) $end : null,
+        'all_day' => (bool) $event->all_day,
+        'description' => $event->description,
+        'color' => $color ?: '#6c757d',
+        'layer' => $event->relationLoaded('layer') && $event->layer
+            ? $this->alterApiFormatCalendarLayer($event->layer, $color)
+            : null,
+    ];
+}
+
+function alterApiFindCalendarLayer($kind)
+{
+    if (!class_exists(\Livstag\EventManager\Models\Layer::class)) {
+        return null;
+    }
+
+    $needles = [
+        'izin' => ['izin', 'leave'],
+        'seyahat' => ['seyahat', 'travel'],
+        'gorev' => ['gorev', 'görev', 'task'],
+        'toplanti' => ['toplanti', 'toplantı', 'meeting'],
+    ];
+    $search = isset($needles[$kind]) ? $needles[$kind] : [$kind];
+    $layers = \Livstag\EventManager\Models\Layer::orderBy('id')->get();
+    foreach ($layers as $layer) {
+        $haystack = mb_strtolower(trim((string) $layer->slug . ' ' . $layer->title));
+        foreach ($search as $needle) {
+            if ($needle !== '' && strpos($haystack, $needle) !== false) {
+                return $layer;
+            }
+        }
+    }
+
+    $fallbackIds = ['izin' => 1, 'seyahat' => 2, 'gorev' => 3];
+    if (isset($fallbackIds[$kind])) {
+        return \Livstag\EventManager\Models\Layer::find($fallbackIds[$kind]);
+    }
+
+    return null;
+}
+
+function alterApiCalendarLayerColor($layer)
+{
+    if ($layer && !empty($layer->color)) {
+        return $layer->color;
+    }
+
+    $id = $layer ? (int) $layer->id : 0;
+    $byId = [
+        1 => '#007bff',
+        2 => '#28a745',
+        3 => '#ffc107',
+        4 => '#dc3545',
+    ];
+    if (isset($byId[$id])) {
+        return $byId[$id];
+    }
+
+    if ($layer) {
+        $haystack = mb_strtolower(trim((string) $layer->slug . ' ' . $layer->title));
+        if (strpos($haystack, 'izin') !== false) {
+            return '#007bff';
+        }
+        if (strpos($haystack, 'seyahat') !== false) {
+            return '#28a745';
+        }
+        if (strpos($haystack, 'gorev') !== false || strpos($haystack, 'görev') !== false) {
+            return '#ffc107';
+        }
+        if (strpos($haystack, 'toplanti') !== false || strpos($haystack, 'toplantı') !== false) {
+            return '#7c3aed';
+        }
+    }
+
+    return '#6c757d';
+}
+
+function alterApiSyncTaskCalendarEvent($task)
+{
+    if (!$task || !class_exists(\Livstag\EventManager\Models\Event::class)) {
+        return;
+    }
+
+    if (empty($task->start_at) && empty($task->deadline_at)) {
+        return;
+    }
+
+    try {
+        $layer = $this->alterApiFindCalendarLayer('gorev');
+        if (!$layer) {
+            return;
+        }
+
+        $startAt = !empty($task->start_at)
+            ? \Carbon\Carbon::parse($task->start_at)->timezone('Europe/Istanbul')
+            : \Carbon\Carbon::parse($task->deadline_at)->timezone('Europe/Istanbul')->setTime(9, 0, 0);
+
+        if (!empty($task->deadline_at)) {
+            $endAt = \Carbon\Carbon::parse($task->deadline_at)->timezone('Europe/Istanbul');
+            if ($endAt->format('H:i:s') === '00:00:00') {
+                $endAt->setTime(18, 0, 0);
+            }
+        } else {
+            $endAt = $startAt->copy()->addHours(8);
+        }
+
+        if ($endAt->lte($startAt)) {
+            $endAt = $startAt->copy()->addHours(8);
+        }
+
+        $event = null;
+        if (!empty($task->event_id)) {
+            $event = \Livstag\EventManager\Models\Event::find($task->event_id);
+        }
+        if (!$event) {
+            $event = new \Livstag\EventManager\Models\Event();
+        }
+
+        $assignee = $task->user ? $this->alterApiUserDisplayName($task->user) : '';
+        $event->layer_id = $layer->id;
+        $event->title = trim($task->name . ($assignee !== '' ? ' - ' . $assignee : ''));
+        $event->start_at = $startAt;
+        $event->end_at = $endAt;
+        $event->all_day = false;
+        $event->description = 'Görev takvim kaydı';
+        $event->save();
+
+        if (empty($task->event_id) && \Schema::hasColumn('livstag_projectmanager_tasks', 'event_id')) {
+            $task->event_id = $event->id;
+            $task->save();
+        }
+    } catch (\Exception $e) {
+        return;
+    }
+}
+
+function alterApiReservationComputedStatus($reservation)
+{
+    if (!$reservation) {
+        return 'upcoming';
+    }
+    if ($reservation->status === 'cancelled') {
+        return 'cancelled';
+    }
+
+    $now = \Carbon\Carbon::now();
+    $start = $reservation->start_at ? \Carbon\Carbon::parse($reservation->start_at) : null;
+    $end = $reservation->end_at ? \Carbon\Carbon::parse($reservation->end_at) : null;
+
+    if ($end && $now->gt($end)) {
+        return 'completed';
+    }
+    if ($start && $now->gte($start) && (!$end || $now->lte($end))) {
+        return 'ongoing';
+    }
+
+    return 'upcoming';
+}
+
+function alterApiFormatVehicle($vehicle, $lastDropoff = null)
+{
+    if (!$vehicle) {
+        return null;
+    }
+
+    return [
+        'id' => (int) $vehicle->id,
+        'title' => $vehicle->title,
+        'slug' => $vehicle->slug,
+        'plate' => $vehicle->plate,
+        'description' => $vehicle->description,
+        'last_dropoff_location' => $lastDropoff,
+    ];
+}
+
+function alterApiFormatReservation($reservation, $status = null)
+{
+    if (!$reservation) {
+        return null;
+    }
+
+    $computed = $status ?: $this->alterApiReservationComputedStatus($reservation);
+
+    return [
+        'id' => (int) $reservation->id,
+        'vehicle_id' => $reservation->vehicle_id ? (int) $reservation->vehicle_id : null,
+        'user_id' => $reservation->user_id ? (int) $reservation->user_id : null,
+        'start_at' => $reservation->start_at ? (string) $reservation->start_at : null,
+        'end_at' => $reservation->end_at ? (string) $reservation->end_at : null,
+        'status' => $computed,
+        'dropoff_location' => $reservation->dropoff_location,
+        'cancel_reason' => $reservation->cancel_reason,
+        'cancelled_by' => $reservation->cancelled_by ? (int) $reservation->cancelled_by : null,
+        'cancelled_at' => $reservation->cancelled_at ? (string) $reservation->cancelled_at : null,
+        'vehicle' => $reservation->relationLoaded('vehicle') && $reservation->vehicle
+            ? $this->alterApiFormatVehicle($reservation->vehicle)
+            : null,
+        'user' => $this->alterApiFormatUserBrief($reservation->user),
+        'cancelled_by_user' => $reservation->relationLoaded('cancelled_by_user')
+            ? $this->alterApiFormatUserBrief($reservation->cancelled_by_user)
+            : null,
+        'created_at' => $reservation->created_at ? (string) $reservation->created_at : null,
+        'updated_at' => $reservation->updated_at ? (string) $reservation->updated_at : null,
+    ];
+}
+
+function alterApiDownload($content, $filename, $contentType)
+{
+    return \Response::make($content, 200, array_merge($this->alterApiDownloadHeaders(), [
+        'Content-Type' => $contentType,
+        'Content-Disposition' => 'attachment; filename="' . $filename . '"',
+    ]));
+}
+
+function alterApiFormatProjectHistory($item)
+{
+    if (!$item) {
+        return null;
+    }
+
+    return [
+        'id' => (int) $item->id,
+        'project_id' => $item->project_id ? (int) $item->project_id : null,
+        'user_id' => $item->user_id ? (int) $item->user_id : null,
+        'note' => $item->note,
+        'user' => $this->alterApiFormatUserBrief($item->user),
+        'created_at' => $item->created_at ? (string) $item->created_at : null,
+        'updated_at' => $item->updated_at ? (string) $item->updated_at : null,
+    ];
+}
+
+function alterApiUserDisplayName($user)
+{
+    if (!$user) {
+        return 'Bir kullanıcı';
+    }
+
+    $name = trim(trim((string) ($user->first_name ?? '')) . ' ' . trim((string) ($user->last_name ?? '')));
+    if ($name !== '') {
+        return $name;
+    }
+
+    return (string) ($user->email ?: 'Bir kullanıcı');
+}
+
+function alterApiTaskCardLabel($taskOrTitle)
+{
+    if (is_object($taskOrTitle)) {
+        $title = trim((string) ($taskOrTitle->name ?? ''));
+    } else {
+        $title = trim((string) $taskOrTitle);
+    }
+
+    if ($title === '') {
+        $title = 'adsız';
+    }
+
+    return '«' . $title . '» kartını';
+}
+
+function alterApiTaskListLabel($name)
+{
+    $name = trim((string) $name);
+    return $name !== '' ? $name : 'Genel';
+}
+
+/**
+ * Append a Trello-style activity line to project history.
+ * $note should be the action text without the actor name
+ * (UI prefixes the actor from user_id).
+ */
+function alterApiRecordProjectHistory($projectId, $user, $note)
+{
+    $projectId = (int) $projectId;
+    $note = trim((string) $note);
+    if ($projectId <= 0 || $note === '') {
+        return null;
+    }
+
+    if (class_exists(\Livstag\ProjectManager\Classes\ProjectActivityLogger::class)) {
+        return \Livstag\ProjectManager\Classes\ProjectActivityLogger::record(
+            $projectId,
+            $user ? (int) $user->id : null,
+            $note
+        );
+    }
+
+    $item = new \Livstag\ProjectManager\Models\History();
+    $item->project_id = $projectId;
+    $item->user_id = $user ? (int) $user->id : null;
+    $item->note = mb_substr($note, 0, 255);
+    $item->save();
+
+    return $item;
+}
+
+function alterApiProjectTrackedFields()
+{
+    return [
+        'name' => 'Ad',
+        'short_name' => 'Kısa ad',
+        'description' => 'Açıklama',
+        'status' => 'Durum',
+        'type' => 'Tür',
+        'alter_project_no' => 'Alter no',
+        'employer' => 'İşveren',
+        'start_date' => 'Başlangıç tarihi',
+        'end_date' => 'Bitiş tarihi',
+        'location' => 'Konum',
+        'country' => 'Ülke',
+    ];
+}
+
+function alterApiProjectFieldSnapshot($project)
+{
+    if (class_exists(\Livstag\ProjectManager\Classes\ProjectActivityLogger::class)) {
+        return \Livstag\ProjectManager\Classes\ProjectActivityLogger::snapshot($project);
+    }
+
+    $row = [];
+    foreach (array_keys($this->alterApiProjectTrackedFields()) as $field) {
+        $value = $project ? $project->{$field} : null;
+        $row[$field] = $this->alterApiNormalizeHistoryDate($value);
+        if ($row[$field] === '' && $value !== null && !($value instanceof \DateTimeInterface)) {
+            $row[$field] = trim((string) $value);
+        }
+    }
+
+    return $row;
+}
+
+function alterApiRecordProjectFieldChanges($projectId, $user, array $before, $project)
+{
+    if (empty($before)) {
+        return;
+    }
+
+    if (class_exists(\Livstag\ProjectManager\Classes\ProjectActivityLogger::class)) {
+        \Livstag\ProjectManager\Classes\ProjectActivityLogger::recordFieldDiffs(
+            (int) $projectId,
+            $user ? (int) $user->id : null,
+            $before,
+            \Livstag\ProjectManager\Classes\ProjectActivityLogger::snapshot($project)
+        );
+        return;
+    }
+
+    $after = $this->alterApiProjectFieldSnapshot($project);
+    foreach ($this->alterApiProjectTrackedFields() as $field => $label) {
+        $old = (string) ($before[$field] ?? '');
+        $new = (string) ($after[$field] ?? '');
+        if ($old === $new) {
+            continue;
+        }
+        if ($old === '' && $new !== '') {
+            $note = $label . ' alanını ' . $this->alterApiQuoteHistoryValue($new) . ' olarak ayarladı';
+        } elseif ($new === '') {
+            $note = $label . ' alanını temizledi';
+        } else {
+            $note = $label . ' alanını ' . $this->alterApiQuoteHistoryValue($old) . ' → ' . $this->alterApiQuoteHistoryValue($new) . ' olarak değiştirdi';
+        }
+        $this->alterApiRecordProjectHistory($projectId, $user, $note);
+    }
+}
+
+function alterApiRoleLabel($role)
+{
+    return strtolower((string) $role) === 'admin' ? 'Yönetici' : 'Üye';
+}
+
+function alterApiWorklogSummary($type, $hours = null, $workedAt = null)
+{
+    $type = strtolower(trim((string) $type));
+    if ($type === 'day') {
+        $kind = 'tam gün';
+    } elseif ($type === 'halfday') {
+        $kind = 'yarım gün';
+    } elseif ($hours !== null && $hours !== '') {
+        $kind = rtrim(rtrim(number_format((float) $hours, 2, ',', ''), '0'), ',') . ' saat';
+    } else {
+        $kind = 'saatlik';
+    }
+
+    $date = '';
+    if ($workedAt) {
+        $date = $workedAt instanceof \DateTimeInterface
+            ? $workedAt->format('Y-m-d')
+            : substr((string) $workedAt, 0, 10);
+    }
+
+    return $date !== '' ? $date . ' tarihli ' . $kind . ' çalışma kaydı' : $kind . ' çalışma kaydı';
+}
+
+function alterApiQuoteHistoryValue($value)
+{
+    if (class_exists(\Livstag\ProjectManager\Classes\ProjectActivityLogger::class)) {
+        return \Livstag\ProjectManager\Classes\ProjectActivityLogger::quote($value);
+    }
+
+    $value = trim((string) $value);
+    if (mb_strlen($value) > 80) {
+        $value = mb_substr($value, 0, 77) . '…';
+    }
+
+    return '«' . $value . '»';
+}
+
+function alterApiNormalizeHistoryDate($value)
+{
+    if ($value instanceof \DateTimeInterface) {
+        return $value->format('Y-m-d');
+    }
+
+    $text = trim((string) $value);
+    if ($text === '') {
+        return '';
+    }
+
+    if (preg_match('/^(\d{4}-\d{2}-\d{2})/', $text, $match)) {
+        return $match[1];
+    }
+
+    return $text;
+}
+
+function alterApiUserCanManageProjectRecord($user, $projectId, $ownerUserId = null)
+{
+    if ($this->alterApiUserIsProjectAdmin($user, $projectId)) {
+        return true;
+    }
+
+    return $ownerUserId && (int) $user->id === (int) $ownerUserId;
+}
+
+function alterApiUserCanManageSubcontractors($user)
+{
+    if ($this->alterApiUserIsOrgAdmin($user)) {
+        return true;
+    }
+
+    return \Livstag\ProjectManager\Models\Member::query()
+        ->where('user_id', $user->id)
+        ->where('role', 'admin')
+        ->whereNull('deleted_at')
+        ->exists();
+}
+
+function alterApiUserHasManagementPermission($user)
+{
+    if (!$user) {
+        return false;
+    }
+
+    if (!$user->relationLoaded('permissions')) {
+        $user->load('permissions');
+    }
+
+    foreach ($user->permissions as $permission) {
+        $code = $this->alterApiNormalizeGroupLabel($permission->code ?? '');
+        $title = $this->alterApiNormalizeGroupLabel($permission->title ?? '');
+        if (in_array($code, ['admin', 'yonetim'], true) || $title === 'yonetim') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiUserIsFormManager($user)
+{
+    if ($this->alterApiUserIsOrgAdmin($user)) {
+        return true;
+    }
+
+    if (!$user->relationLoaded('permissions')) {
+        $user->load('permissions');
+    }
+
+    foreach (['manage_forms', 'form_manager'] as $code) {
+        if ($user->hasPermission($code)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiUserCanManageFile($user, $fileModel)
+{
+    if ($this->alterApiFileIsGeneral($fileModel)) {
+        if ($this->alterApiUserInManagementGroup($user)) {
+            return true;
+        }
+
+        return !empty($fileModel->user_id) && (int) $fileModel->user_id === (int) $user->id;
+    }
+
+    if (!$this->alterApiUserCanAccessProject($user, $fileModel->project_id)) {
+        return false;
+    }
+
+    if ($this->alterApiUserIsProjectAdmin($user, $fileModel->project_id)) {
+        return true;
+    }
+
+    if (!empty($fileModel->user_id) && (int) $fileModel->user_id === (int) $user->id) {
+        return true;
+    }
+
+    return false;
+}
+
+function alterApiFileVersionNote($input)
+{
+    if (!is_array($input)) {
+        return '';
+    }
+
+    return trim((string) ($input['note'] ?? $input['version_note'] ?? ''));
+}
+
+function alterApiArchivePortalFileVersion($fileModel)
+{
+    $fileModel->loadMissing(['file', 'user']);
+    $data = is_array($fileModel->data) ? $fileModel->data : [];
+    $versions = isset($data['versions']) && is_array($data['versions']) ? $data['versions'] : [];
+    $old = $fileModel->file;
+    $nextNum = count($versions) + 1;
+    $entry = [
+        'version' => $nextNum,
+        'uploaded_at' => optional($fileModel->updated_at ?: $fileModel->created_at)->toAtomString(),
+        'uploaded_by' => $fileModel->user_id,
+        'uploaded_by_name' => $this->alterApiUserDisplayName($fileModel->user),
+        'note' => trim((string) ($data['current_note'] ?? '')),
+        'name' => $old ? ($old->file_name ?: $fileModel->title) : $fileModel->title,
+        'size' => $old ? ($old->file_size ?? null) : null,
+        'url' => $old ? $this->alterApiFileUrl($old) : null,
+        'stored_path' => null,
+    ];
+
+    if ($old) {
+        try {
+            $local = $old->getLocalPath();
+            if ($local && is_file($local)) {
+                $dir = storage_path('app/uploads/file-versions/' . $fileModel->id);
+                if (!is_dir($dir)) {
+                    mkdir($dir, 0777, true);
+                }
+                $safe = preg_replace('/[^A-Za-z0-9._-]+/', '_', (string) ($old->file_name ?: 'file'));
+                $dest = $dir . '/v' . $nextNum . '-' . $safe;
+                if (@copy($local, $dest)) {
+                    $entry['stored_path'] = $dest;
+                }
+            }
+        } catch (\Exception $e) {
+            // Keep URL fallback if the disk copy fails.
+        }
+    }
+
+    $versions[] = $entry;
+    $data['versions'] = $versions;
+    $fileModel->data = $data;
+}
+
+function alterApiFormatPortalFile($fileModel)
+{
+    $fileModel->loadMissing(['file', 'project', 'user']);
+    $attached = $fileModel->file;
+    $meta = $this->alterApiFormatFileMeta($attached);
+    $hasCurrent = (bool) $attached;
+    $data = is_array($fileModel->data) ? $fileModel->data : [];
+    $archived = isset($data['versions']) && is_array($data['versions']) ? $data['versions'] : [];
+    $currentNote = trim((string) ($data['current_note'] ?? ''));
+    $currentNum = count($archived) + ($hasCurrent ? 1 : 0);
+    if ($currentNum < 1 && $hasCurrent) {
+        $currentNum = 1;
+    }
+
+    $formatRow = function ($row, $isCurrent) {
+        $n = (int) ($row['version'] ?? 0);
+        $by = $row['uploaded_by_name'] ?? $row['uploaded_by'] ?? null;
+        if (is_numeric($by) && empty($row['uploaded_by_name'])) {
+            $by = (string) $by;
+        }
+
+        return [
+            'version' => $n,
+            'uploaded_at' => $row['uploaded_at'] ?? null,
+            'uploaded_by' => $by,
+            'note' => isset($row['note']) ? (string) $row['note'] : '',
+            'available' => !empty($row['available']) || !empty($row['stored_path']) || !empty($row['name']) || $isCurrent,
+            'size' => $row['size'] ?? null,
+            'name' => $row['name'] ?? null,
+            'is_current' => (bool) $isCurrent,
+        ];
+    };
+
+    $archivedRows = [];
+    foreach ($archived as $row) {
+        $archivedRows[] = $formatRow($row, false);
+    }
+
+    $currentRows = [];
+    if ($hasCurrent) {
+        $currentRows[] = $formatRow([
+            'version' => $currentNum ?: 1,
+            'uploaded_at' => optional($fileModel->updated_at ?: $fileModel->created_at)->toAtomString(),
+            'uploaded_by_name' => $this->alterApiUserDisplayName($fileModel->user),
+            'uploaded_by' => $fileModel->user_id,
+            'note' => $currentNote,
+            'available' => true,
+            'size' => $attached->file_size ?? null,
+            'name' => $meta['name'] ?? $fileModel->title,
+        ], true);
+    }
+
+    $versions = array_merge($currentRows, array_reverse($archivedRows));
+    $latest = $versions[0] ?? null;
+
+    return [
+        'id' => $fileModel->id,
+        'name' => $fileModel->title,
+        'title' => $fileModel->title,
+        'type' => $meta['extension'] ?? ($attached ? ($attached->extension ?? null) : null),
+        'category' => $fileModel->category,
+        'project_id' => $fileModel->project_id ? (int) $fileModel->project_id : null,
+        'project_name' => $fileModel->project->name ?? null,
+        'is_general' => $this->alterApiFileIsGeneral($fileModel),
+        'is_private' => (bool) $fileModel->is_private,
+        'subcontractor_id' => $fileModel->subcontractor_id,
+        'user_id' => $fileModel->user_id ?? null,
+        'file_url' => null,
+        'download_url' => null,
+        'updated_at' => optional($fileModel->updated_at)->toAtomString(),
+        'created_at' => optional($fileModel->created_at)->toAtomString(),
+        'current_version' => $latest ? (int) $latest['version'] : null,
+        'versions' => $versions,
+    ];
+}
+
+function alterApiDownloadPortalFile($fileModel)
+{
+    $fileModel->loadMissing(['file']);
+    $versionParam = Request::get('version');
+    $formatted = $this->alterApiFormatPortalFile($fileModel);
+    $versions = $formatted['versions'] ?? [];
+
+    if (empty($versions)) {
+        if ($fileModel->file) {
+            return $this->alterApiDownloadAttachedFile($fileModel->file);
+        }
+        return $this->alterApiError('Bu dosyanın indirilebilir sürümü yok', 404);
+    }
+
+    $target = $versions[0];
+    if ($versionParam !== null && $versionParam !== '') {
+        $num = (int) $versionParam;
+        $found = null;
+        foreach ($versions as $row) {
+            if ((int) $row['version'] === $num) {
+                $found = $row;
+                break;
+            }
+        }
+        if (!$found) {
+            return $this->alterApiError('Sürüm bulunamadı', 404);
+        }
+        $target = $found;
+    }
+
+    $latestNum = (int) $versions[0]['version'];
+    if ((int) $target['version'] === $latestNum && $fileModel->file) {
+        return $this->alterApiDownloadAttachedFile($fileModel->file);
+    }
+
+    $data = is_array($fileModel->data) ? $fileModel->data : [];
+    $archived = isset($data['versions']) && is_array($data['versions']) ? $data['versions'] : [];
+    foreach ($archived as $row) {
+        if ((int) ($row['version'] ?? 0) !== (int) $target['version']) {
+            continue;
+        }
+        if (!empty($row['stored_path']) && is_file($row['stored_path'])) {
+            $name = $row['name'] ?: ('surum-' . $target['version']);
+            return $this->alterApiStreamLocalFile($row['stored_path'], $name);
+        }
+        $resolved = $this->alterApiLocalPathFromPublicUrl($row['url'] ?? null);
+        if ($resolved) {
+            $name = $row['name'] ?: ('surum-' . $target['version']);
+            return $this->alterApiStreamLocalFile($resolved, $name);
+        }
+    }
+
+    return $this->alterApiError('Dosya içeriği bulunamadı', 404);
+}
+
+function alterApiDownloadTtlMinutes()
+{
+    return 10;
+}
+
+function alterApiDownloadCacheKey($token)
+{
+    return 'alter_dl_' . preg_replace('/[^a-f0-9]/i', '', (string) $token);
+}
+
+function alterApiDownloadExpiredResponse()
+{
+    $html = '<!doctype html><meta charset="utf-8"><title>İndirme</title>'
+        . '<p>Bu indirme bağlantısı geçersiz, kullanılmış veya süresi dolmuş. Portaldan tekrar İndir’e basın.</p>';
+
+    return \Response::make($html, 410, [
+        'Content-Type' => 'text/html; charset=UTF-8',
+        'Cache-Control' => 'no-store',
+        'X-Robots-Tag' => 'noindex, nofollow',
+        'Access-Control-Allow-Origin' => '*',
+    ]);
+}
+
+function alterApiUserCanViewSubmission($user, $submission)
+{
+    if (!$user || !$submission) {
+        return false;
+    }
+
+    if ((int) $submission->user_id === (int) $user->id) {
+        return true;
+    }
+
+    if ($this->alterApiUserIsFormManager($user)) {
+        return true;
+    }
+
+    $form = $submission->form;
+    if (!$form && !empty($submission->form_id)) {
+        $form = \Livstag\FormManager\Models\Form::find($submission->form_id);
+    }
+    if (!$form) {
+        return false;
+    }
+
+    $user->loadMissing('groups');
+    $groupIds = $user->groups ? $user->groups->pluck('id')->all() : [];
+
+    $matchesPerson = function ($query) use ($user, $groupIds) {
+        $query->where(function ($inner) use ($user, $groupIds) {
+            $inner->where('user_id', $user->id);
+            if (!empty($groupIds)) {
+                $inner->orWhereIn('group_id', $groupIds);
+            }
+        });
+    };
+
+    if (class_exists(\Livstag\FormManager\Models\Submitter::class)
+        && \Livstag\FormManager\Models\Submitter::where('form_id', $form->id)->where($matchesPerson)->exists()) {
+        return true;
+    }
+
+    if (class_exists(\Livstag\FormManager\Models\Recipient::class)
+        && \Livstag\FormManager\Models\Recipient::where('form_id', $form->id)->where($matchesPerson)->exists()) {
+        return true;
+    }
+
+    if (!class_exists(\Livstag\FormManager\Models\Approver::class)) {
+        return false;
+    }
+
+    return \Livstag\FormManager\Models\Approver::where('form_id', $form->id)
+        ->where(function ($query) use ($user, $groupIds) {
+            $query->where(function ($inner) use ($user) {
+                $inner->where('type', 'user')->where('user_id', $user->id);
+            });
+            if (!empty($groupIds)) {
+                $query->orWhere(function ($inner) use ($groupIds) {
+                    $inner->where('type', 'group')->whereIn('group_id', $groupIds);
+                });
+            }
+        })
+        ->exists();
+}
+
+function alterApiValidateDownloadRequest($user, array $input)
+{
+    $resource = strtolower(trim((string) ($input['resource'] ?? $input['type'] ?? '')));
+    $id = (int) ($input['id'] ?? $input['file_id'] ?? $input['communication_id'] ?? $input['submission_id'] ?? 0);
+
+    if ($resource === 'file') {
+        $fileModel = \Livstag\ProjectManager\Models\File::find($id);
+        if (!$fileModel) {
+            return $this->alterApiError('Dosya bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $fileModel->project_id)) {
+            return $this->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+        if (!$this->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+
+        $payload = ['type' => 'file', 'file_id' => (int) $fileModel->id];
+        if (array_key_exists('version', $input) && $input['version'] !== '' && $input['version'] !== null) {
+            $payload['version'] = (int) $input['version'];
+        }
+
+        return $payload;
+    }
+
+    if ($resource === 'communication') {
+        $communication = \Livstag\ProjectManager\Models\Communication::find($id);
+        if (!$communication) {
+            return $this->alterApiError('Yazışma bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $communication->project_id)) {
+            return $this->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+        }
+        if (!$this->alterApiCommunicationVisibleToUser($user, $communication)) {
+            return $this->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+        }
+
+        $payload = ['type' => 'communication', 'communication_id' => (int) $communication->id];
+        if (array_key_exists('attachment', $input) && $input['attachment'] !== '' && $input['attachment'] !== null) {
+            $payload['attachment'] = (int) $input['attachment'];
+        }
+
+        return $payload;
+    }
+
+    if ($resource === 'form_pdf' || $resource === 'submission_pdf') {
+        $submission = \Livstag\FormManager\Models\Submission::with('form')->find($id);
+        if (!$submission) {
+            return $this->alterApiError('Başvuru bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanViewSubmission($user, $submission)) {
+            return $this->alterApiError('Bu başvuruya erişim yetkiniz yok', 403);
+        }
+
+        return ['type' => 'form_pdf', 'submission_id' => (int) $submission->id];
+    }
+
+    if ($resource === 'form_export' || $resource === 'submissions_export') {
+        return ['type' => 'form_export'];
+    }
+
+    if ($resource === 'subcontractor_contract') {
+        $this->alterApiEnsureSubcontractorContractTable();
+        $row = \DB::table('livstag_projectmanager_subcontractor_contracts')
+            ->where('id', $id)
+            ->whereNull('deleted_at')
+            ->first();
+        if (!$row || empty($row->file_id)) {
+            return $this->alterApiError('Sözleşme bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $row->project_id)) {
+            return $this->alterApiError('Bu sözleşmeye erişim yetkiniz yok', 403);
+        }
+
+        return [
+            'type' => 'subcontractor_contract',
+            'contract_id' => (int) $row->id,
+            'file_id' => (int) $row->file_id,
+        ];
+    }
+
+    return $this->alterApiError('Geçersiz indirme kaynağı', 422);
+}
+
+function alterApiIssueDownloadTicket($user, array $input)
+{
+    $payload = $this->alterApiValidateDownloadRequest($user, $input);
+    if ($payload instanceof \Illuminate\Http\JsonResponse) {
+        return $payload;
+    }
+
+    $token = bin2hex(random_bytes(32));
+    $expiresAt = \Carbon\Carbon::now()->addMinutes($this->alterApiDownloadTtlMinutes());
+    $record = array_merge($payload, [
+        'user_id' => (int) $user->id,
+        'issued_at' => \Carbon\Carbon::now()->toAtomString(),
+    ]);
+
+    \Cache::put($this->alterApiDownloadCacheKey($token), $record, $expiresAt);
+
+    return [
+        'url' => url('/api/downloads/' . $token),
+        'expires_in' => $this->alterApiDownloadTtlMinutes() * 60,
+        'expires_at' => $expiresAt->toAtomString(),
+    ];
+}
+
+function alterApiIssueDownloadRedirect($user, array $input)
+{
+    $ticket = $this->alterApiIssueDownloadTicket($user, $input);
+    if ($ticket instanceof \Illuminate\Http\JsonResponse) {
+        return $ticket;
+    }
+
+    return \Redirect::to($ticket['url']);
+}
+
+function alterApiFulfillDownloadTicket($user, array $record)
+{
+    $type = $record['type'] ?? '';
+
+    if ($type === 'file') {
+        $fileModel = \Livstag\ProjectManager\Models\File::with(['file', 'project', 'user'])
+            ->find($record['file_id'] ?? 0);
+        if (!$fileModel) {
+            return $this->alterApiError('Dosya bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $fileModel->project_id)
+            || !$this->alterApiFileVisibleToUser($user, $fileModel)) {
+            return $this->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
+        }
+        if (isset($record['version'])) {
+            Request::merge(['version' => $record['version']]);
+        }
+
+        return $this->alterApiDownloadPortalFile($fileModel);
+    }
+
+    if ($type === 'communication') {
+        $communication = \Livstag\ProjectManager\Models\Communication::with(['file', 'attachments', 'project'])
+            ->find($record['communication_id'] ?? 0);
+        if (!$communication) {
+            return $this->alterApiError('Yazışma bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $communication->project_id)
+            || !$this->alterApiCommunicationVisibleToUser($user, $communication)) {
+            return $this->alterApiError('Bu yazışmaya erişim yetkiniz yok', 403);
+        }
+        if (array_key_exists('attachment', $record)) {
+            Request::merge(['attachment' => $record['attachment']]);
+        }
+
+        return $this->alterApiDownloadCommunication($communication);
+    }
+
+    if ($type === 'form_pdf') {
+        return $this->alterApiFulfillSubmissionPdf($user, (int) ($record['submission_id'] ?? 0));
+    }
+
+    if ($type === 'form_export') {
+        return $this->alterApiFulfillSubmissionsExport($user);
+    }
+
+    if ($type === 'subcontractor_contract') {
+        $this->alterApiEnsureSubcontractorContractTable();
+        $row = \DB::table('livstag_projectmanager_subcontractor_contracts')
+            ->where('id', (int) ($record['contract_id'] ?? 0))
+            ->whereNull('deleted_at')
+            ->first();
+        if (!$row || (int) $row->file_id !== (int) ($record['file_id'] ?? 0)) {
+            return $this->alterApiError('Sözleşme bulunamadı', 404);
+        }
+        if (!$this->alterApiUserCanAccessProject($user, $row->project_id)) {
+            return $this->alterApiError('Bu sözleşmeye erişim yetkiniz yok', 403);
+        }
+
+        $file = \System\Models\File::find((int) $row->file_id);
+        return $this->alterApiDownloadAttachedFile($file);
+    }
+
+    if ($type === 'prepared' && !empty($record['body'])) {
+        $binary = base64_decode($record['body'], true);
+        if ($binary === false) {
+            return $this->alterApiError('Dosya içeriği bulunamadı', 404);
+        }
+
+        return $this->alterApiDownload(
+            $binary,
+            $record['filename'] ?? 'download',
+            $record['content_type'] ?? 'application/octet-stream'
+        );
+    }
+
+    return $this->alterApiError('Geçersiz indirme kaynağı', 422);
+}
+
+function alterApiRedeemDownloadTicket($token)
+{
+    $token = preg_replace('/[^a-f0-9]/i', '', (string) $token);
+    if ($token === '' || strlen($token) < 32) {
+        return $this->alterApiDownloadExpiredResponse();
+    }
+
+    $record = \Cache::pull($this->alterApiDownloadCacheKey($token));
+    if (!is_array($record) || empty($record['user_id'])) {
+        return $this->alterApiDownloadExpiredResponse();
+    }
+
+    $user = \Livstag\UserManager\Models\User::with('groups')->find($record['user_id']);
+    if (!$user) {
+        return $this->alterApiDownloadExpiredResponse();
+    }
+
+    return $this->alterApiFulfillDownloadTicket($user, $record);
+}
+
+function alterApiVisibleSubmissionsForExport($user)
+{
+    $mine = \Livstag\FormManager\Models\Submission::with(['form', 'user'])->where('user_id', $user->id)->get();
+
+    $approverFormIds = collect();
+    if (class_exists(\Livstag\FormManager\Models\Approver::class)) {
+        $approverFormIds = \Livstag\FormManager\Models\Approver::where('type', 'user')->where('user_id', $user->id)->pluck('form_id');
+        $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+        if (!empty($groupIds)) {
+            $approverFormIds = $approverFormIds->merge(
+                \Livstag\FormManager\Models\Approver::where('type', 'group')->whereIn('group_id', $groupIds)->pluck('form_id')
+            );
+        }
+        $approverFormIds = $approverFormIds->unique()->filter();
+    }
+
+    $others = collect();
+    if ($approverFormIds->isNotEmpty() || $this->alterApiUserIsFormManager($user)) {
+        $query = \Livstag\FormManager\Models\Submission::with(['form', 'user']);
+        if (!$this->alterApiUserIsFormManager($user) && $approverFormIds->isNotEmpty()) {
+            $query->whereIn('form_id', $approverFormIds);
+        }
+        $others = $query->get();
+    }
+
+    return $mine->concat($others)->unique('id')->sortByDesc('submitted_at')->values();
+}
+
+function alterApiFulfillSubmissionPdf($user, $submissionId)
+{
+    $submission = \Livstag\FormManager\Models\Submission::with(['form', 'user', 'records'])->find($submissionId);
+    if (!$submission) {
+        return $this->alterApiError('Başvuru bulunamadı', 404);
+    }
+    if (!$this->alterApiUserCanViewSubmission($user, $submission)) {
+        return $this->alterApiError('Bu başvuruya erişim yetkiniz yok', 403);
+    }
+
+    try {
+        $binary = $this->alterApiRenderSubmissionPdf($submission);
+    } catch (\Exception $e) {
+        return $this->alterApiError('PDF oluşturulamadı', 500);
+    }
+
+    $number = preg_replace('/[^A-Za-z0-9._-]+/', '-', (string) ($submission->form_number ?: $submission->id));
+    $number = trim($number, '-');
+    if ($number === '') {
+        $number = (string) $submission->id;
+    }
+
+    return $this->alterApiDownload($binary, 'form-' . $number . '.pdf', 'application/pdf');
+}
+
+function alterApiRenderSubmissionPdf($submission)
+{
+    $themePdf = base_path('themes/alter-portal-2026-api-theme/pdf');
+    $fontDir = storage_path('app/pdf-fonts');
+    $uniDir = $fontDir . DIRECTORY_SEPARATOR . 'unifont';
+    if (!is_dir($uniDir) && !mkdir($uniDir, 0777, true) && !is_dir($uniDir)) {
+        throw new \RuntimeException('PDF yazı tipi klasörü oluşturulamadı');
+    }
+
+    foreach (array('DejaVuSans.ttf', 'DejaVuSans-Bold.ttf') as $fontFile) {
+        $target = $uniDir . DIRECTORY_SEPARATOR . $fontFile;
+        if (!is_file($target) && !copy($themePdf . DIRECTORY_SEPARATOR . $fontFile, $target)) {
+            throw new \RuntimeException('PDF yazı tipi kopyalanamadı');
+        }
+    }
+
+    if (!defined('FPDF_FONTPATH')) {
+        define('FPDF_FONTPATH', $fontDir . DIRECTORY_SEPARATOR);
+    }
+
+    require_once $themePdf . DIRECTORY_SEPARATOR . 'tfpdf.php';
+    require_once $themePdf . DIRECTORY_SEPARATOR . 'ttfonts.php';
+
+    $title = $submission->form ? (string) $submission->form->title : 'Form';
+    $applicant = $submission->user
+        ? trim($submission->user->first_name . ' ' . $submission->user->last_name)
+        : '';
+    $statusMap = array(
+        'pending' => 'Onay bekliyor',
+        'approved' => 'Onaylandı',
+        'rejected' => 'Reddedildi',
+        'cancelled' => 'İptal edildi',
+    );
+    $status = $statusMap[$submission->status] ?? ($submission->status ?: 'Beklemede');
+    if ($submission->is_archived) {
+        $status .= ' · Arşiv';
+    }
+    $submittedAt = optional($submission->submitted_at)->format('d.m.Y H:i') ?: '';
+
+    $pdf = new \tFPDF('P', 'mm', 'A4');
+    $pdf->SetTitle($title, true);
+    $pdf->SetAuthor('Engineering Portal', true);
+    $pdf->SetMargins(14, 16, 14);
+    $pdf->SetAutoPageBreak(true, 16);
+    $pdf->AddFont('DejaVu', '', 'DejaVuSans.ttf', true);
+    $pdf->AddFont('DejaVu', 'B', 'DejaVuSans-Bold.ttf', true);
+    $pdf->AddPage();
+
+    $pdf->SetFillColor(15, 42, 74);
+    $pdf->Rect(0, 0, 210, 32, 'F');
+    $pdf->SetTextColor(186, 206, 224);
+    $pdf->SetFont('DejaVu', '', 9);
+    $pdf->SetXY(14, 7);
+    $pdf->Cell(0, 5, 'ENGINEERING PORTAL', 0, 1);
+    $pdf->SetTextColor(255, 255, 255);
+    $pdf->SetFont('DejaVu', 'B', 15);
+    $pdf->SetX(14);
+    $pdf->MultiCell(182, 7, $title, 0, 'L');
+
+    $pdf->SetY(40);
+    $pdf->SetTextColor(55, 65, 81);
+    $pdf->SetFont('DejaVu', '', 10);
+    $meta = array(
+        'Form no' => (string) $submission->form_number,
+        'Başvuran' => $applicant,
+        'Tarih' => $submittedAt,
+        'Durum' => $status,
+    );
+    foreach ($meta as $label => $value) {
+        if ($value === '') {
+            continue;
+        }
+        $pdf->SetFont('DejaVu', 'B', 10);
+        $pdf->Cell(28, 6, $label, 0, 0);
+        $pdf->SetFont('DejaVu', '', 10);
+        $pdf->Cell(0, 6, $value, 0, 1);
+    }
+
+    $pdf->Ln(4);
+    $pdf->SetDrawColor(226, 232, 240);
+    $pdf->Line(14, $pdf->GetY(), 196, $pdf->GetY());
+    $pdf->Ln(5);
+
+    foreach ($submission->records as $record) {
+        $label = trim((string) $record->field_name);
+        $value = trim((string) $record->value);
+        if ($label === '' && $value === '') {
+            continue;
+        }
+        if ($pdf->GetY() > 250) {
+            $pdf->AddPage();
+        }
+        $pdf->SetTextColor(100, 116, 139);
+        $pdf->SetFont('DejaVu', 'B', 9);
+        $pdf->MultiCell(0, 5, $label !== '' ? $label : 'Alan', 0, 'L');
+        $pdf->SetTextColor(15, 23, 42);
+        $pdf->SetFont('DejaVu', '', 11);
+        $pdf->MultiCell(0, 6, $value !== '' ? $value : '—', 0, 'L');
+        $pdf->Ln(1);
+        $pdf->SetDrawColor(226, 232, 240);
+        $pdf->Line(14, $pdf->GetY(), 196, $pdf->GetY());
+        $pdf->Ln(4);
+    }
+
+    if ($pdf->GetY() > 230) {
+        $pdf->AddPage();
+    }
+    $pdf->Ln(6);
+    $pdf->SetTextColor(15, 23, 42);
+    $pdf->SetFont('DejaVu', 'B', 12);
+    $pdf->Cell(0, 8, 'İmza', 0, 1);
+    $pdf->SetFont('DejaVu', '', 9);
+    $pdf->SetTextColor(100, 116, 139);
+    $pdf->MultiCell(0, 5, 'Bu çıktı ıslak imza için hazırlanmıştır.', 0, 'L');
+    $pdf->Ln(10);
+
+    $lineY = $pdf->GetY();
+    $pdf->SetDrawColor(15, 23, 42);
+    $pdf->Line(14, $lineY, 92, $lineY);
+    $pdf->Line(114, $lineY, 196, $lineY);
+    $pdf->Ln(3);
+    $pdf->SetFont('DejaVu', 'B', 10);
+    $pdf->SetTextColor(15, 23, 42);
+    $pdf->Cell(100, 5, 'Başvuran', 0, 0);
+    $pdf->Cell(82, 5, 'Onaylayan', 0, 1);
+    $pdf->SetFont('DejaVu', '', 9);
+    $pdf->SetTextColor(71, 85, 105);
+    $pdf->Cell(100, 5, $applicant !== '' ? $applicant : 'Ad soyad', 0, 0);
+    $pdf->Cell(82, 5, 'Ad soyad', 0, 1);
+    $pdf->Cell(100, 5, 'Tarih: ' . ($submittedAt !== '' ? substr($submittedAt, 0, 10) : '............'), 0, 0);
+    $pdf->Cell(82, 5, 'Tarih: ............', 0, 1);
+
+    return $pdf->Output('S');
+}
+
+function alterApiFulfillSubmissionsExport($user)
+{
+    $rows = $this->alterApiVisibleSubmissionsForExport($user);
+
+    $headers = ['ID', 'Form', 'Form No', 'Kullanici', 'Email', 'Tarih', 'Durum', 'Arsiv'];
+    $lines = [implode(';', $headers)];
+
+    foreach ($rows as $s) {
+        $status = $s->status;
+        if ($s->is_archived) {
+            $status = $status . '/arsiv';
+        }
+        $name = $s->user ? trim($s->user->first_name . ' ' . $s->user->last_name) : '';
+        $email = $s->user ? $s->user->email : '';
+        $title = $s->form ? $s->form->title : '';
+        $lines[] = implode(';', [
+            $s->id,
+            str_replace(';', ',', (string) $title),
+            $s->form_number,
+            str_replace(';', ',', $name),
+            $email,
+            optional($s->submitted_at)->format('Y-m-d H:i'),
+            $status,
+            $s->is_archived ? '1' : '0',
+        ]);
+    }
+
+    $csv = implode("\n", $lines);
+    $filename = 'basvurular_' . \Carbon\Carbon::now()->format('Ymd_His') . '.csv';
+
+    if (class_exists(\PhpOffice\PhpSpreadsheet\Spreadsheet::class)) {
+        try {
+            $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+            $sheet = $spreadsheet->getActiveSheet();
+            foreach ($headers as $i => $title) {
+                $sheet->setCellValueByColumnAndRow($i + 1, 1, $title);
+            }
+            $rowNum = 2;
+            foreach ($rows as $s) {
+                $sheet->setCellValueByColumnAndRow(1, $rowNum, $s->id);
+                $sheet->setCellValueByColumnAndRow(2, $rowNum, ($s->form ? $s->form->title : '') . ' ' . $s->form_number);
+                $sheet->setCellValueByColumnAndRow(3, $rowNum, $s->form_number);
+                $sheet->setCellValueByColumnAndRow(4, $rowNum, $s->user ? trim($s->user->first_name . ' ' . $s->user->last_name) : '');
+                $sheet->setCellValueByColumnAndRow(5, $rowNum, $s->user ? $s->user->email : '');
+                $sheet->setCellValueByColumnAndRow(6, $rowNum, optional($s->submitted_at)->format('Y-m-d H:i'));
+                $sheet->setCellValueByColumnAndRow(7, $rowNum, $s->status);
+                $sheet->setCellValueByColumnAndRow(8, $rowNum, $s->is_archived ? 'Arsivlendi' : '');
+                $rowNum++;
+            }
+            $tmp = tempnam(sys_get_temp_dir(), 'xlsx');
+            $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
+            $writer->save($tmp);
+            $binary = file_get_contents($tmp);
+            @unlink($tmp);
+
+            return $this->alterApiDownload(
+                $binary,
+                'basvurular_' . \Carbon\Carbon::now()->format('Ymd_His') . '.xlsx',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            );
+        } catch (\Exception $e) {
+            // fall through to CSV
+        }
+    }
+
+    return $this->alterApiDownload("\xEF\xBB\xBF" . $csv, $filename, 'text/csv; charset=UTF-8');
+}
+
+function alterApiOnboardingSteps()
+{
+    return [
+        1 => ['key' => 'welcome', 'title' => 'Hoş Geldiniz'],
+        2 => ['key' => 'personal', 'title' => 'Kişisel Bilgiler'],
+        3 => ['key' => 'password', 'title' => 'Şifre'],
+        4 => ['key' => 'address', 'title' => 'Adres'],
+        5 => ['key' => 'emergency', 'title' => 'Acil Durum'],
+        6 => ['key' => 'documents', 'title' => 'Belgeler'],
+        7 => ['key' => 'inventory', 'title' => 'Demirbaş'],
+        8 => ['key' => 'complete', 'title' => 'Özet ve Tamamla'],
+    ];
+}
+
+function alterApiProcessOnboardingInventory($user, $input)
+{
+    if (!isset($input['assets']) || $input['assets'] === '' || $input['assets'] === '[]') {
+        return [];
+    }
+
+    $assets = $input['assets'];
+    if (is_string($assets)) {
+        $assets = json_decode($assets, true);
+    }
+
+    if (!is_array($assets) || empty($assets)) {
+        return [];
+    }
+
+    $created = [];
+    $allowedImageTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
+
+    foreach ($assets as $index => $asset) {
+        if (!is_array($asset)) {
+            continue;
+        }
+
+        $name = trim((string) ($asset['name'] ?? ''));
+        if ($name === '') {
+            continue;
+        }
+
+        $inventory = new \Livstag\UserManager\Models\Inventory();
+        $inventory->user_id = $user->id;
+        $inventory->name = $name;
+
+        if (isset($asset['description']) && \Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
+            $description = trim((string) $asset['description']);
+            if ($description !== '') {
+                $inventory->description = $description;
+            }
+        }
+
+        $assetId = $asset['id'] ?? null;
+        if ($assetId && Input::hasFile('asset_photo_' . $assetId)) {
+            $photoFile = Input::file('asset_photo_' . $assetId);
+            if (in_array($photoFile->getMimeType(), $allowedImageTypes)) {
+                $inventory->photo = $photoFile;
+            }
+        }
+
+        $inventory->save();
+        $inventory->refresh();
+        $created[] = $this->alterApiFormatInventory($inventory, $user);
+    }
+
+    return $created;
+}
+
+function alterApiUserInventories($user)
+{
+    return \Livstag\UserManager\Models\Inventory::where('user_id', $user->id)
+        ->whereNull('deleted_at')
+        ->orderBy('created_at', 'desc')
+        ->get()
+        ->map(function ($inventory) use ($user) {
+            return $this->alterApiFormatInventory($inventory, $user);
+        })
+        ->values()
+        ->all();
+}
+
+function alterApiOnboardingRequiredFields()
+{
+    return [
+        'birthday',
+        'employment_at',
+        'blood_type',
+        'home_address',
+        'emergency_contact_name',
+        'emergency_contact_phone',
+        'title',
+        'phone',
+        'location',
+        'tckn',
+    ];
+}
+
+function alterApiOnboardingFieldStepMap()
+{
+    return [
+        'birthday' => 2,
+        'employment_at' => 2,
+        'blood_type' => 2,
+        'title' => 2,
+        'phone' => 2,
+        'location' => 2,
+        'tckn' => 2,
+        'home_address' => 4,
+        'emergency_contact_name' => 5,
+        'emergency_contact_phone' => 5,
+    ];
+}
+
+function alterApiOnboardingMissingFieldsUpToStep($user, $upToStep)
+{
+    $map = $this->alterApiOnboardingFieldStepMap();
+    $missingFields = [];
+
+    foreach ($this->alterApiOnboardingRequiredFields() as $fieldName) {
+        if (!empty($user->{$fieldName})) {
+            continue;
+        }
+
+        $fieldStep = isset($map[$fieldName]) ? (int) $map[$fieldName] : 999;
+        if ($fieldStep <= (int) $upToStep) {
+            $missingFields[] = $fieldName;
+        }
+    }
+
+    return $missingFields;
+}
+
+function alterApiOnboardingMissingFieldsAll($user)
+{
+    $steps = $this->alterApiOnboardingSteps();
+
+    return $this->alterApiOnboardingMissingFieldsUpToStep($user, count($steps));
+}
+
+function alterApiOnboardingStepHasCompletionData($input, $step)
+{
+    if ($step === 6 || $step === 7) {
+        return true;
+    }
+
+    $checks = [
+        2 => ['birthday', 'employment_at', 'blood_type', 'title', 'phone', 'location', 'tckn'],
+        3 => ['password'],
+        4 => ['home_address'],
+        5 => ['emergency_contact_name', 'emergency_contact_phone'],
+    ];
+
+    if (!isset($checks[$step])) {
+        return false;
+    }
+
+    foreach ($checks[$step] as $field) {
+        if (isset($input[$field]) && $input[$field] !== '') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function alterApiOnboardingStatus($user)
+{
+    $steps = $this->alterApiOnboardingSteps();
+    $currentStep = (int) ($user->onboarding_step ?: 1);
+    if ($currentStep < 1) {
+        $currentStep = 1;
+    }
+    if ($currentStep > count($steps)) {
+        $currentStep = count($steps);
+    }
+
+    $totalStepCount = count($steps);
+    if ($currentStep >= $totalStepCount) {
+        $missingFields = $this->alterApiOnboardingMissingFieldsAll($user);
+    } else {
+        $missingFields = $this->alterApiOnboardingMissingFieldsUpToStep($user, $currentStep);
+    }
+
+    return [
+        'onboarded' => (bool) $user->onboarded,
+        'onboarding_step' => $currentStep,
+        'total_steps' => $totalStepCount,
+        'steps' => array_values($steps),
+        'missing_fields' => $missingFields,
+        'complete' => empty($this->alterApiOnboardingMissingFieldsAll($user)),
+    ];
+}
+
+function alterApiUserOnboardingResponse($user)
+{
+    $userResponse = $this->alterApiSanitizeUser($user)->toArray();
+    $fileFields = [
+        'photo' => 'photo_url',
+        'cv' => 'cv_url',
+        'chamber_registration_document' => 'chamber_registration_document_url',
+        'diploma_document' => 'diploma_document_url',
+        'notarized_signature_statement' => 'notarized_signature_statement_url',
+        'work_experience_proof_documents' => 'work_experience_proof_documents_url',
+    ];
+
+    foreach ($fileFields as $relation => $urlKey) {
+        $userResponse[$urlKey] = $this->alterApiFileUrl($user->{$relation});
+    }
+
+    $userResponse['inventories'] = $this->alterApiUserInventories($user);
+
+    return array_merge($userResponse, $this->alterApiOnboardingStatus($user));
+}
+
+function alterApiApplyCommunicationFiles($communication, $payload = null)
+{
+    $needsSave = false;
+
+    if (Input::hasFile('letter_file')) {
+        $communication->file = Input::file('letter_file');
+        $needsSave = true;
+    }
+
+    if (Input::hasFile('attachment_files')) {
+        $files = Input::file('attachment_files');
+        if (!is_array($files)) {
+            $files = [$files];
+        }
+        foreach ($files as $attachment) {
+            if ($attachment) {
+                $communication->attachments()->add($attachment);
+            }
+        }
+    }
+
+    if ($needsSave) {
+        $communication->save();
+    }
+}
+
+function alterApiMapTaskStatusIn($status)
+{
+    $status = strtolower(trim((string) $status));
+
+    if (in_array($status, ['completed', 'complete', 'done'], true)) {
+        return 'completed';
+    }
+    if (in_array($status, ['cancelled', 'canceled'], true)) {
+        return 'cancelled';
+    }
+    if (in_array($status, ['in_progress', 'ongoing'], true)) {
+        return 'in_progress';
+    }
+
+    return 'open';
+}
+
+/**
+ * Work plan reports "pending" where the task table stores "open".
+ */
+function alterApiMapTaskStatusOut($task)
+{
+    if ($task->cancelled_at || in_array($task->status, ['cancelled', 'canceled'], true)) {
+        return 'cancelled';
+    }
+    if ($task->completed_at || in_array($task->status, ['completed', 'complete', 'done'], true)) {
+        return 'completed';
+    }
+    if (in_array($task->status, ['in_progress', 'ongoing'], true)) {
+        return 'in_progress';
+    }
+
+    return 'pending';
+}
+
+function alterApiAttachTaskCommentCounts($tasks)
+{
+    $collection = collect($tasks)->filter();
+    $ids = $collection->pluck('id')->filter()->unique()->values()->all();
+    if (empty($ids)) {
+        return $collection;
+    }
+
+    $counts = [];
+    try {
+        $counts = \Livstag\ProjectManager\Models\TaskComment::whereIn('task_id', $ids)
+            ->selectRaw('task_id, COUNT(*) as aggregate')
+            ->groupBy('task_id')
+            ->pluck('aggregate', 'task_id')
+            ->all();
+    } catch (\Exception $e) {
+        $counts = [];
+    }
+
+    foreach ($collection as $task) {
+        $task->comments_count = (int) ($counts[$task->id] ?? $counts[(string) $task->id] ?? 0);
+    }
+
+    return $collection;
+}
+
+function alterApiSetTaskViewer($user)
+{
+    $this['apiTaskViewer'] = $user;
+}
+
+function alterApiParseTaskMoment($value, $role = 'start')
+{
+    if ($value === null || $value === '') {
+        return null;
+    }
+
+    try {
+        $raw = trim((string) $value);
+        return \Carbon\Carbon::parse($raw, 'Europe/Istanbul');
+    } catch (\Exception $e) {
+        return false;
+    }
+}
+
+function alterApiResolveTaskStart($value)
+{
+    if ($value === null || $value === '') {
+        return null;
+    }
+
+    return $this->alterApiParseTaskMoment($value, 'start');
+}
+
+function alterApiAssignTaskSchedule($task, array $payload)
+{
+    $startAt = $this->alterApiResolveTaskStart($payload['start_at'] ?? null);
+    if ($startAt === false) {
+        return $this->alterApiError('start_at geçersiz', 422);
+    }
+    $task->start_at = $startAt;
+
+    $deadlineRaw = $payload['deadline_at'] ?? $payload['due_date'] ?? null;
+    if ($deadlineRaw === null || trim((string) $deadlineRaw) === '') {
+        return $this->alterApiError('Bitiş tarihi gereklidir', 422);
+    }
+
+    $deadlineAt = $this->alterApiParseTaskMoment($deadlineRaw, 'deadline');
+    if ($deadlineAt === false) {
+        return $this->alterApiError('deadline_at geçersiz', 422);
+    }
+    $task->deadline_at = $deadlineAt;
+
+    return null;
+}
+
+function alterApiFormatTaskMoment($value)
+{
+    if (empty($value)) {
+        return null;
+    }
+
+    try {
+        return \Carbon\Carbon::parse($value)->format('Y-m-d\TH:i:s');
+    } catch (\Exception $e) {
+        return null;
+    }
+}
+
+function alterApiTaskPayloadIsStatusOnly(array $payload)
+{
+    $allowed = ['status', 'note', 'cancel_note', 'reopen_note', 'complete_note'];
+    $hasStatus = false;
+
+    foreach ($payload as $key => $value) {
+        if (!in_array($key, $allowed, true)) {
+            return false;
+        }
+        if ($key === 'status') {
+            $hasStatus = true;
+        }
+    }
+
+    return $hasStatus;
+}
+
+function alterApiTaskAccess($user, $task)
+{
+    $projectId = (int) ($task->tasklist->project_id ?? $task->project_id ?? 0);
+    $isManagementTask = empty($task->tasklist_id) && $projectId <= 0;
+    $isAssignee = $user && (int) ($task->user_id ?? 0) === (int) $user->id;
+    $isProjectAdmin = $projectId > 0 && $user && $this->alterApiUserIsProjectAdmin($user, $projectId);
+    $isManagement = $user && $this->alterApiUserIsManagement($user);
+
+    if ($isManagementTask) {
+        return [
+            'can_comment' => $isAssignee || $isManagement,
+            'can_transition' => $isAssignee || $isManagement,
+            'can_manage' => $isManagement,
+        ];
+    }
+
+    return [
+        'can_comment' => ($projectId > 0 && $user && $this->alterApiUserCanAccessProject($user, $projectId)) || $isAssignee,
+        'can_transition' => $isAssignee || $isProjectAdmin,
+        'can_manage' => (bool) $isProjectAdmin,
+    ];
+}
+
+function alterApiGuardTaskChange($user, $task, array $payload)
+{
+    $access = $this->alterApiTaskAccess($user, $task);
+
+    if ($this->alterApiTaskPayloadIsStatusOnly($payload)) {
+        if (!$access['can_transition'] && !$access['can_manage']) {
+            return $this->alterApiError('Bu görevde değişiklik yapma yetkiniz yok', 403);
+        }
+
+        return null;
+    }
+
+    if (!$access['can_manage']) {
+        return $this->alterApiError('Bu görevde değişiklik yapma yetkiniz yok', 403);
+    }
+
+    return null;
+}
+
+function alterApiFormatTask($task, $fallbackGroup = null)
+{
+    if (!$task) {
+        return null;
+    }
+
+    // The parent list already contains these tasks. Leaving that relation on the
+    // task makes toArray() walk list → tasks → list until the request dies.
+    if ($task->relationLoaded('tasklist') && $task->tasklist && $task->tasklist->relationLoaded('tasks')) {
+        $list = clone $task->tasklist;
+        $list->unsetRelation('tasks');
+        $task->setRelation('tasklist', $list);
+    }
+
+    $row = $task->makeHidden(['data'])->toArray();
+
+    if ($task->user) {
+        $row['user'] = $this->alterApiSanitizeUser($task->user)->toArray();
+    }
+
+    $listName = $fallbackGroup;
+    if ($listName === null && $task->tasklist_id) {
+        $listName = $task->relationLoaded('tasklist')
+            ? ($task->tasklist->name ?? null)
+            : ($task->tasklist->name ?? null);
+    }
+
+    $row['start_at'] = $this->alterApiFormatTaskMoment($task->start_at);
+    $row['deadline_at'] = $this->alterApiFormatTaskMoment($task->deadline_at);
+    $row['title'] = $task->name;
+    $row['status'] = $this->alterApiMapTaskStatusOut($task);
+    $row['tasklist_id'] = $task->tasklist_id ? (int) $task->tasklist_id : null;
+    $row['project_id'] = $task->tasklist->project_id ?? null;
+    $row['group_name'] = $task->tasklist_id
+        ? ($listName ?: ($task->tasklist->name ?? 'Görevler'))
+        : 'Yönetimden Gelen Görev';
+    $row['is_management'] = empty($task->tasklist_id);
+    $row['comments_count'] = (int) ($task->comments_count ?? 0);
+    $row['assignee_name'] = $this->alterApiUserDisplayName($task->user);
+
+    $viewer = $this['apiTaskViewer'] ?? null;
+    if ($viewer) {
+        $access = $this->alterApiTaskAccess($viewer, $task);
+        $row['can_comment'] = (bool) $access['can_comment'];
+        $row['can_transition'] = (bool) $access['can_transition'];
+        $row['can_manage'] = (bool) $access['can_manage'];
+    }
+
+    if ($task->tasklist && $task->tasklist->project) {
+        $row['project'] = $task->tasklist->project->only(['id', 'name', 'slug', 'status']);
+    }
+
+    return $row;
+}
+
+function alterApiFormatTasklist($tasklist, $includeTasks = false)
+{
+    if (!$tasklist) {
+        return null;
+    }
+
+    $row = [
+        'id' => (int) $tasklist->id,
+        'project_id' => $tasklist->project_id ? (int) $tasklist->project_id : null,
+        'name' => $tasklist->name,
+        'slug' => $tasklist->slug,
+        'description' => $tasklist->description,
+        'status' => $tasklist->status,
+        'created_at' => $tasklist->created_at ? (string) $tasklist->created_at : null,
+        'updated_at' => $tasklist->updated_at ? (string) $tasklist->updated_at : null,
+    ];
+
+    if ($includeTasks && $tasklist->relationLoaded('tasks')) {
+        $row['tasks'] = $tasklist->tasks->map(function ($task) use ($tasklist) {
+            $task->setRelation('tasklist', $tasklist);
+            return $this->alterApiFormatTask($task, $tasklist->name);
+        })->values()->all();
+    }
+
+    return $row;
+}
+
+function alterApiFormatTaskComment($comment)
+{
+    if (!$comment) {
+        return null;
+    }
+
+    return [
+        'id' => (int) $comment->id,
+        'task_id' => (int) $comment->task_id,
+        'body' => $comment->body,
+        'user_id' => $comment->user_id ? (int) $comment->user_id : null,
+        'user' => $this->alterApiFormatUserBrief($comment->user),
+        'created_at' => optional($comment->created_at)->timezone('Europe/Istanbul')->toIso8601String(),
+    ];
+}
+
+function alterApiResolveTasklist($projectId, $name)
+{
+    $name = trim((string) $name);
+    if ($name === '') {
+        $name = 'Genel';
+    }
+
+    $existing = \Livstag\ProjectManager\Models\Tasklist::query()
+        ->where('project_id', (int) $projectId)
+        ->where('name', $name)
+        ->first();
+    if ($existing) {
+        return $existing;
+    }
+
+    $tasklist = new \Livstag\ProjectManager\Models\Tasklist();
+    $tasklist->project_id = (int) $projectId;
+    $tasklist->name = $name;
+    $tasklist->slug = \Illuminate\Support\Str::slug($name);
+    $tasklist->status = 'active';
+    $tasklist->save();
+
+    return $tasklist;
+}
+
+/**
+ * Keeps status, the completed_at/cancelled_at stamps and the matching note
+ * column consistent. Reopening clears both stamps.
+ */
+function alterApiApplyTaskStatus($task, $status, array $payload = [])
+{
+    $task->status = $status;
+
+    if ($status === 'completed') {
+        $task->completed_at = $task->completed_at ?: \Carbon\Carbon::now();
+        $task->cancelled_at = null;
+        if (array_key_exists('complete_note', $payload)) {
+            $task->complete_note = $payload['complete_note'];
+        }
+        return;
+    }
+
+    if ($status === 'cancelled') {
+        $task->cancelled_at = $task->cancelled_at ?: \Carbon\Carbon::now();
+        $task->completed_at = null;
+        if (array_key_exists('cancel_note', $payload)) {
+            $task->cancel_note = $payload['cancel_note'];
+        }
+        return;
+    }
+
+    $task->completed_at = null;
+    $task->cancelled_at = null;
+    if (array_key_exists('reopen_note', $payload)) {
+        $task->reopen_note = $payload['reopen_note'];
+    }
+}
+
+/**
+ * Shared PATCH semantics for a task, used by both /api/projects/tasks/:id and
+ * /api/projects/:id/tasks/:task_id so the two stay in step. Appends
+ * Trello-style history lines for list moves, status changes and renames.
+ * Returns a JsonResponse on validation failure, otherwise null.
+ */
+function alterApiApplyTaskUpdate($task, array $payload, $user, $projectId)
+{
+    $beforeName = (string) $task->name;
+    $beforeStatus = $this->alterApiMapTaskStatusIn($task->status);
+    $beforeListId = (int) $task->tasklist_id;
+    $beforeListName = $this->alterApiTaskListLabel($task->tasklist->name ?? null);
+    $beforeUserId = $task->user_id ? (int) $task->user_id : 0;
+    $beforeDeadline = $this->alterApiNormalizeHistoryDate($task->deadline_at);
+    $beforeStart = $this->alterApiNormalizeHistoryDate($task->start_at);
+    $beforeDescription = trim((string) $task->description);
+    $beforePriority = trim((string) $task->priority);
+
+    if (array_key_exists('name', $payload) || array_key_exists('title', $payload)) {
+        $task->name = $payload['name'] ?? $payload['title'];
+    }
+
+    foreach (['description', 'priority', 'user_id', 'complete_note', 'cancel_note', 'reopen_note'] as $field) {
+        if (array_key_exists($field, $payload)) {
+            $value = $payload[$field];
+            if ($field === 'user_id' && ($value === '' || $value === false)) {
+                $value = null;
+            }
+            $task->{$field} = $value;
+        }
+    }
+
+    foreach (['start_at' => 'start', 'deadline_at' => 'deadline'] as $field => $role) {
+        if (!array_key_exists($field, $payload)) {
+            continue;
+        }
+        if ($payload[$field] === null || $payload[$field] === '') {
+            if ($role === 'deadline') {
+                return $this->alterApiError('Bitiş tarihi gereklidir', 422);
+            }
+            $task->{$field} = null;
+            continue;
+        }
+        $parsed = $this->alterApiParseTaskMoment($payload[$field], $role);
+        if ($parsed === false) {
+            return $this->alterApiError($field . ' geçersiz', 422);
+        }
+        $task->{$field} = $parsed;
+    }
+
+    if (array_key_exists('due_date', $payload) && !array_key_exists('deadline_at', $payload)) {
+        if ($payload['due_date'] === null || $payload['due_date'] === '') {
+            return $this->alterApiError('Bitiş tarihi gereklidir', 422);
+        } else {
+            $parsedDue = $this->alterApiParseTaskMoment($payload['due_date'], 'deadline');
+            if ($parsedDue === false) {
+                return $this->alterApiError('due_date geçersiz', 422);
+            }
+            $task->deadline_at = $parsedDue;
+        }
+    }
+
+    $movedList = false;
+    $afterListName = $beforeListName;
+
+    if (array_key_exists('tasklist_id', $payload) && (int) $payload['tasklist_id'] > 0) {
+        $nextList = \Livstag\ProjectManager\Models\Tasklist::find((int) $payload['tasklist_id']);
+        if (!$nextList || (int) $nextList->project_id !== (int) $projectId) {
+            return $this->alterApiError('Geçersiz tasklist_id', 422);
+        }
+        if ((int) $nextList->id !== $beforeListId) {
+            $task->tasklist_id = $nextList->id;
+            $afterListName = $this->alterApiTaskListLabel($nextList->name);
+            $movedList = true;
+        }
+    } elseif (array_key_exists('group_name', $payload) || array_key_exists('phase', $payload)) {
+        $nextList = $this->alterApiResolveTasklist($projectId, $payload['group_name'] ?? $payload['phase']);
+        if ((int) $nextList->id !== $beforeListId) {
+            $task->tasklist_id = $nextList->id;
+            $afterListName = $this->alterApiTaskListLabel($nextList->name);
+            $movedList = true;
+        }
+    }
+
+    $statusChanged = false;
+    $afterStatus = $beforeStatus;
+
+    if (array_key_exists('status', $payload)) {
+        $afterStatus = $this->alterApiMapTaskStatusIn($payload['status']);
+        $statusChanged = $afterStatus !== $beforeStatus;
+        $this->alterApiApplyTaskStatus($task, $afterStatus, $payload);
+    }
+
+    $task->save();
+    $task->load(['user', 'tasklist.project']);
+    $this->alterApiSyncTaskCalendarEvent($task);
+
+    $card = $this->alterApiTaskCardLabel($task);
+    $notes = [];
+
+    if ($movedList) {
+        $notes[] = $card . ' ' . $beforeListName . ' listesinden ' . $afterListName . ' listesine taşıdı';
+    }
+
+    if ($statusChanged) {
+        if ($afterStatus === 'completed') {
+            $notes[] = $card . ' ' . $beforeListName . ' listesinden Tamamlandı listesine taşıdı';
+        } elseif ($afterStatus === 'cancelled') {
+            $notes[] = $card . ' iptal edildi olarak işaretledi';
+        } elseif ($beforeStatus === 'completed') {
+            $notes[] = $card . ' Tamamlandı listesinden ' . $afterListName . ' listesine taşıdı';
+        } else {
+            $notes[] = $card . ' durumunu güncelledi';
+        }
+    }
+
+    $afterName = (string) $task->name;
+    if ($afterName !== $beforeName && $beforeName !== '') {
+        $notes[] = $this->alterApiTaskCardLabel($beforeName) . ' «' . $afterName . '» olarak yeniden adlandırdı';
+    }
+
+    $afterUserId = $task->user_id ? (int) $task->user_id : 0;
+    if ($afterUserId !== $beforeUserId) {
+        if ($afterUserId === 0) {
+            $notes[] = $card . ' atamasını kaldırdı';
+        } else {
+            $notes[] = $card . ' ' . $this->alterApiUserDisplayName($task->user) . ' kullanıcısına atadı';
+        }
+    }
+
+    $afterDeadline = $this->alterApiNormalizeHistoryDate($task->deadline_at);
+    if ($afterDeadline !== $beforeDeadline) {
+        if ($afterDeadline === '') {
+            $notes[] = $card . ' son tarihini temizledi';
+        } else {
+            $notes[] = $card . ' son tarihini ' . $this->alterApiQuoteHistoryValue($afterDeadline) . ' olarak değiştirdi';
+        }
+    }
+
+    $afterStart = $this->alterApiNormalizeHistoryDate($task->start_at);
+    if ($afterStart !== $beforeStart) {
+        if ($afterStart === '') {
+            $notes[] = $card . ' başlangıç tarihini temizledi';
+        } else {
+            $notes[] = $card . ' başlangıç tarihini ' . $this->alterApiQuoteHistoryValue($afterStart) . ' olarak değiştirdi';
+        }
+    }
+
+    if (trim((string) $task->description) !== $beforeDescription) {
+        $notes[] = $card . ' açıklamasını güncelledi';
+    }
+
+    if (trim((string) $task->priority) !== $beforePriority) {
+        $notes[] = $card . ' önceliğini güncelledi';
+    }
+
+    foreach (array_unique($notes) as $note) {
+        $this->alterApiRecordProjectHistory($projectId, $user, $note);
+    }
+
+    return null;
+}
+
+function alterApiMentionIdsFromCommentText($text)
+{
+    $text = (string) $text;
+    if ($text === '' || strpos($text, '@') === false) {
+        return [];
+    }
+
+    $users = \Livstag\UserManager\Models\User::query()
+        ->get(['id', 'first_name', 'last_name']);
+
+    $ids = [];
+    foreach ($users as $user) {
+        $name = trim(trim((string) $user->first_name) . ' ' . trim((string) $user->last_name));
+        if ($name === '') {
+            continue;
+        }
+        $pattern = '/@' . preg_quote($name, '/') . '(?=$|\s|[.,;:!?])/iu';
+        if (preg_match($pattern, $text)) {
+            $ids[] = (int) $user->id;
+        }
+    }
+
+    return $ids;
+}
+
+/**
+ * Directory people can be called to attention; ids that do not exist are dropped.
+ */
+function alterApiFilterMentionableUserIds($projectId, $userIds)
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', (array) $userIds))));
+
+    if (empty($ids)) {
+        return [];
+    }
+
+    return \Livstag\UserManager\Models\User::query()
+        ->whereIn('id', $ids)
+        ->pluck('id')
+        ->map(function ($id) {
+            return (int) $id;
+        })
+        ->unique()
+        ->values()
+        ->all();
+}
+
+function onBeforePageStart()
+{
+    $this['api'] = $this;
+}
+
+/**
+ * The whole API surface is served by pages under pages/api/; each entry
+ * below is a sub-path of one of them.
+ */
+function alterApiEndpoints()
+{
+    return [
+        // home.htm
+        'GET /',
+        // auth.htm
+        'GET /api/auth',
+        'GET /api/auth/access',
+        'POST /api/auth/login',
+        'POST /api/auth/refresh',
+        'GET|POST /api/auth/onboarding',
+        'POST /api/auth/onboarding/skip',
+        // users.htm
+        'GET|POST /api/users',
+        'POST /api/users/invite',
+        'POST /api/users/password',
+        'GET|PATCH|PUT /api/users/:id',
+        // units.htm
+        'GET|POST|PUT|PATCH|DELETE /api/units',
+        'GET|PUT|PATCH|DELETE /api/units/:id',
+        'POST /api/units/:id/members',
+        'DELETE /api/units/:id/members/:user_id',
+        // projects.htm
+        'GET|POST /api/projects',
+        'GET|PUT|PATCH|DELETE /api/projects/:id',
+        'GET|POST /api/projects/:id/members',
+        'GET|PATCH|DELETE /api/projects/:id/members/:member_id',
+        'GET|POST /api/projects/:id/subcontractors',
+        'GET|DELETE /api/projects/:id/subcontractors/:subcontractor_id',
+        'GET|POST /api/projects/:id/subcontractors/:subcontractor_id/contracts',
+        'DELETE /api/projects/:id/subcontractors/:subcontractor_id/contracts/:contract_id',
+        'GET|POST /api/projects/:id/comments',
+        'GET|PATCH|DELETE /api/projects/:id/comments/:comment_id',
+        'GET|POST /api/projects/:id/worklogs',
+        'GET|PATCH|DELETE /api/projects/:id/worklogs/:worklog_id',
+        'GET|POST /api/projects/:id/history',
+        'GET|PATCH|DELETE /api/projects/:id/history/:history_id',
+        'GET|POST /api/projects/:id/files',
+        'GET|PATCH|DELETE /api/projects/:id/files/:file_id',
+        'GET /api/projects/:id/files/:file_id/download',
+        'POST /api/projects/:id/files/:file_id/versions',
+        'GET /api/projects/:id/communications',
+        'GET /api/projects/:id/communications/:communication_id',
+        'GET|POST /api/projects/:id/tasklists',
+        'GET|PATCH|DELETE /api/projects/:id/tasklists/:tasklist_id',
+        'GET|POST /api/projects/:id/tasks',
+        'GET|PATCH|PUT|DELETE /api/projects/:id/tasks/:task_id',
+        'POST /api/projects/:id/tasks/:task_id/complete',
+        'POST /api/projects/:id/tasks/:task_id/cancel',
+        'POST /api/projects/:id/tasks/:task_id/reopen',
+        'GET|POST /api/projects/:id/tasks/:task_id/comments',
+        'GET|POST|PUT|PATCH|DELETE /api/projects/:id/work-plan',
+        // projects.htm — cross-project rollups (non-numeric first segment)
+        'GET|POST /api/projects/files',
+        'GET|PATCH|DELETE /api/projects/files/:file_id',
+        'GET /api/projects/files/:file_id/download',
+        'POST /api/projects/files/:file_id/versions',
+        'GET|POST /api/projects/tasks',
+        'GET|PATCH|PUT|DELETE /api/projects/tasks/:task_id',
+        'POST /api/projects/tasks/:task_id/complete',
+        'POST /api/projects/tasks/:task_id/cancel',
+        'POST /api/projects/tasks/:task_id/reopen',
+        'GET|POST /api/projects/tasks/:task_id/comments',
+        'GET|POST /api/projects/communications',
+        'GET|PUT|PATCH /api/projects/communications/:communication_id',
+        'GET /api/projects/communications/:communication_id/download',
+        'POST /api/projects/communications/:communication_id/regenerate-summary',
+        'GET|POST /api/projects/subcontractors',
+        'GET|PATCH|DELETE /api/projects/subcontractors/:subcontractor_id',
+        'GET /api/projects/worklogs',
+        // dashboard.htm
+        'GET /api/dashboard',
+        'GET /api/dashboard/activity',
+        'GET /api/dashboard/charts',
+        'GET /api/dashboard/all',
+        'GET /api/dashboard/widgets',
+        // inventory.htm
+        'GET|POST /api/inventory',
+        'GET|PATCH|DELETE /api/inventory/:id',
+        // forms.htm
+        'GET|POST /api/forms',
+        'GET /api/forms/submissions',
+        'GET /api/forms/submissions/export',
+        'GET|POST /api/forms/submissions/:id',
+        'GET /api/forms/submissions/:id/pdf',
+        'GET|POST|PATCH /api/forms/:code',
+        'POST /api/forms/:code/assign',
+        // downloads.htm — one-time, short-lived download tickets
+        'POST /api/downloads',
+        'GET /api/downloads/:token',
+        // calendar.htm
+        'GET /api/calendar',
+        'GET /api/calendar/layers',
+        'GET|POST /api/calendar/events',
+        'GET|DELETE /api/calendar/events/:id',
+        // vehicles.htm
+        'GET /api/vehicles',
+        'GET /api/vehicles/:id',
+        'GET /api/vehicles/calendar',
+        'GET|POST /api/vehicles/reservations',
+        'GET|PATCH|PUT /api/vehicles/reservations/:id',
+        'POST|PATCH /api/vehicles/reservations/:id/cancel',
+        // settings.htm
+        'GET /api/settings',
+        'GET|PATCH|PUT /api/settings/profile',
+        'POST /api/settings/password',
+        'GET|PATCH|PUT /api/settings/preferences',
+        'POST /api/settings/feedback',
+        'GET /api/settings/notifications',
+        'POST|PATCH /api/settings/notifications/read-all',
+        'GET /api/settings/notifications/:id',
+        'POST|PATCH /api/settings/notifications/:id/read',
+        // system.htm
+        'GET /api/system',
+        'GET /api/system/health',
+        'POST /api/system/webhooks',
+        'POST /api/system/webhooks/incoming',
+        'GET /api/system/search',
+        'GET /api/system/audit',
+    ];
+}
+?>
+==
+{% page %}

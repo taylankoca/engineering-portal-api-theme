@@ -1,0 +1,61 @@
+title = "API Downloads"
+url = "/api/downloads/:token?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Illuminate\Http\JsonResponse;
+
+function onStart()
+{
+    $token = trim((string) $this->param('token'));
+    $method = Request::method();
+
+    if ($method === 'OPTIONS') {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Headers: Content-Type, Authorization');
+        header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+        return Response::make('', 204);
+    }
+
+    if ($method === 'POST' && $token === '') {
+        $this['api']->alterApiCors('GET, POST, OPTIONS');
+
+        $user = $this['api']->alterApiAuthenticate(['with' => 'groups']);
+        if ($user instanceof JsonResponse) {
+            return $user;
+        }
+
+        $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) {
+            $input = post() ?: [];
+        }
+
+        $ticket = $this['api']->alterApiIssueDownloadTicket($user, $input);
+        if ($ticket instanceof JsonResponse) {
+            return $ticket;
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'url' => $ticket['url'],
+            'expires_in' => $ticket['expires_in'],
+            'expires_at' => $ticket['expires_at'],
+        ]);
+    }
+
+    if ($method === 'GET' && $token !== '') {
+        header('Access-Control-Allow-Origin: *');
+        return $this['api']->alterApiRedeemDownloadTicket($token);
+    }
+
+    if ($method === 'GET') {
+        $this['api']->alterApiCors('GET, POST, OPTIONS');
+        return $this['api']->alterApiError('İndirme jetonu gerekli', 404);
+    }
+
+    $this['api']->alterApiCors('GET, POST, OPTIONS');
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+?>
+==

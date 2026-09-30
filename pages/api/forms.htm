@@ -1,0 +1,1511 @@
+title = "API Forms"
+url = "/api/forms/:code?/:resource?/:resource_id?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\FormManager\Models\Form;
+use Livstag\FormManager\Models\Field;
+use Livstag\FormManager\Models\Submission;
+use Livstag\FormManager\Models\Record;
+use Livstag\FormManager\Models\Approver;
+use Livstag\FormManager\Models\Approval;
+use Livstag\FormManager\Models\Recipient;
+use Livstag\FormManager\Models\Submitter;
+use Livstag\UserManager\Models\User;
+use Livstag\EventManager\Models\Layer;
+use Livstag\EventManager\Models\Event;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Http\JsonResponse;
+use Carbon\Carbon;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PATCH, OPTIONS')) {
+        return $response;
+    }
+
+    $authResult = $this['api']->alterApiAuthenticate(['with' => 'groups']);
+    if ($authResult instanceof JsonResponse) {
+        return $authResult;
+    }
+
+    $this['api']->alterApiApplyLocale();
+
+    /** @var \Livstag\UserManager\Models\User $user */
+    $user = $authResult;
+
+    $method = Request::method();
+    $code = trim((string) $this->param('code'));
+    $resource = strtolower(trim((string) $this->param('resource')));
+    $resourceId = trim((string) $this->param('resource_id'));
+
+    if ($code === '') {
+        return $this->handleFormsCollection($user, $method);
+    }
+
+    // "submissions" ayrılmış bir yoldur, form kodu olarak değerlendirilmez
+    if (strtolower($code) === 'submissions') {
+        if ($resource === '') {
+            if ($method !== 'GET') {
+                return $this['api']->alterApiError('Yalnızca GET yöntemi destekleniyor', 405);
+            }
+
+            return $this->handleSubmissionsIndex($user);
+        }
+
+        if (strtolower($resource) === 'export') {
+            if ($method !== 'GET') {
+                return $this['api']->alterApiError('Yalnızca GET yöntemi destekleniyor', 405);
+            }
+
+            return $this->handleSubmissionsExport($user);
+        }
+
+        if (!ctype_digit($resource)) {
+            return $this['api']->alterApiError('Geçersiz başvuru kimliği', 404);
+        }
+
+        if (strtolower($resourceId) === 'pdf') {
+            if ($method !== 'GET') {
+                return $this['api']->alterApiError('Yalnızca GET yöntemi destekleniyor', 405);
+            }
+
+            return $this->handleSubmissionPdf($user, (int) $resource);
+        }
+
+        return $this->handleSubmissionDetail($user, (int) $resource, $method);
+    }
+
+    $form = Form::where('code', $code)->first();
+    if (!$form) {
+        return $this['api']->alterApiError('Form bulunamadı', 404);
+    }
+
+    if ($resource === 'assign') {
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this->handleAssign($user, $form);
+    }
+
+    if ($resource !== '') {
+        return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+    }
+
+    if ($method === 'GET') {
+        return $this->respondWithForm($user, $form);
+    }
+
+    if ($method === 'POST') {
+        return $this->handleSubmission($user, $form);
+    }
+
+    if ($method === 'PATCH') {
+        return $this->handleFormUpdate($user, $form);
+    }
+
+    return $this['api']->alterApiError('Desteklenmeyen HTTP yöntemi', 405);
+}
+
+function handleFormsCollection($user, $method)
+{
+    if ($method === 'POST') {
+        if (!$this['api']->alterApiUserIsFormManager($user)) {
+            return $this['api']->alterApiError('Form yönetimi için yetkiniz yok', 403);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $code = trim((string) ($payload['code'] ?? ''));
+        $title = trim((string) ($payload['title'] ?? ''));
+
+        if ($code === '' || $title === '') {
+            return $this['api']->alterApiError('code ve title gereklidir', 422);
+        }
+
+        if (strtolower($code) === 'submissions') {
+            return $this['api']->alterApiError('"submissions" ayrılmış bir form kodudur', 422);
+        }
+
+        if (Form::where('code', $code)->exists()) {
+            return $this['api']->alterApiError('Bu form kodu zaten kullanılıyor', 422);
+        }
+
+        $form = new Form();
+        $form->code = $code;
+        $form->title = $title;
+        $form->description = $payload['description'] ?? null;
+        $form->save();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'form' => [
+                'id' => $form->id,
+                'code' => $form->code,
+                'title' => $form->title,
+                'requires_approval' => false,
+            ],
+            'message' => 'Form oluşturuldu',
+        ], 201);
+    }
+
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Yalnızca GET yöntemi destekleniyor', 405);
+    }
+
+    $forms = Form::withCount('approvers')->orderBy('title')->get();
+
+    $formsPayload = $forms->map(function ($form) use ($user) {
+        return [
+            'id' => $form->id,
+            'code' => $form->code,
+            'title' => $form->title,
+            'description' => $form->description,
+            'requires_approval' => $this->formRequiresApproval($form),
+            'can_submit' => $this->userCanSubmitToForm($user, $form),
+            'can_approve' => $this->userCanApproveForm($user, $form),
+            'updated_at' => optional($form->updated_at)->toAtomString(),
+        ];
+    });
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'can_manage' => (bool) $this['api']->alterApiUserIsFormManager($user),
+        'forms' => $formsPayload,
+    ]);
+}
+
+function handleFormUpdate($user, $form)
+{
+    if (!$this['api']->alterApiUserIsFormManager($user)) {
+        return $this['api']->alterApiError('Form yönetimi için yetkiniz yok', 403);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $previousLocale = $this['api']->alterApiUseSourceLocale();
+
+    if (array_key_exists('title', $payload)) {
+        $form->title = trim((string) $payload['title']);
+    }
+
+    if (array_key_exists('description', $payload)) {
+        $form->description = $payload['description'];
+    }
+
+    $form->save();
+
+    if (!empty($payload['fields']) && is_array($payload['fields'])) {
+        foreach ($payload['fields'] as $index => $fieldData) {
+            if (!is_array($fieldData)) {
+                continue;
+            }
+
+            $field = null;
+            if (!empty($fieldData['id'])) {
+                $field = Field::where('form_id', $form->id)->find((int) $fieldData['id']);
+            } elseif (!empty($fieldData['key'])) {
+                $field = Field::where('form_id', $form->id)->where('key', $fieldData['key'])->first();
+            }
+
+            if (!$field) {
+                $field = new Field();
+                $field->form_id = $form->id;
+            }
+
+            foreach (['label', 'key', 'type', 'default'] as $attr) {
+                if (array_key_exists($attr, $fieldData)) {
+                    $field->{$attr} = $fieldData[$attr];
+                }
+            }
+
+            if (array_key_exists('read_only', $fieldData)) {
+                $field->read_only = !empty($fieldData['read_only']);
+            }
+
+            if (array_key_exists('sort_order', $fieldData)) {
+                $field->sort_order = (int) $fieldData['sort_order'];
+            } elseif (!$field->exists) {
+                $field->sort_order = $index + 1;
+            }
+
+            if (array_key_exists('options', $fieldData) && is_array($fieldData['options'])) {
+                $field->default = implode(',', array_map(function ($option) {
+                    return trim((string) $option);
+                }, $fieldData['options']));
+            }
+
+            $field->save();
+        }
+    }
+
+    $this['api']->alterApiRestoreLocale($previousLocale);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'form' => [
+            'id' => $form->id,
+            'code' => $form->code,
+            'title' => $form->title,
+            'description' => $form->description,
+            'requires_approval' => $this->formRequiresApproval($form),
+        ],
+        'message' => 'Form güncellendi',
+    ]);
+}
+
+function handleAssign($user, $form)
+{
+    if (!$this['api']->alterApiUserIsFormManager($user)) {
+        return $this['api']->alterApiError('Form yönetimi için yetkiniz yok', 403);
+    }
+
+    $payload = $this['api']->alterApiParsePayload();
+    $targetUserId = (int) ($payload['user_id'] ?? 0);
+    $groupId = (int) ($payload['group_id'] ?? 0);
+
+    if (!$targetUserId && !$groupId) {
+        return $this['api']->alterApiError('user_id veya group_id gereklidir', 422);
+    }
+
+    if ($targetUserId && !User::find($targetUserId)) {
+        return $this['api']->alterApiError('Geçersiz user_id', 422);
+    }
+
+    $submitter = new Submitter();
+    $submitter->form_id = $form->id;
+
+    if ($targetUserId) {
+        $submitter->type = 'user';
+        $submitter->user_id = $targetUserId;
+    } else {
+        $submitter->type = 'group';
+        $submitter->group_id = $groupId;
+    }
+
+    $submitter->save();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'submitter' => [
+            'id' => $submitter->id,
+            'form_id' => $submitter->form_id,
+            'user_id' => $submitter->user_id,
+            'group_id' => $submitter->group_id,
+        ],
+        'message' => 'Submitter atandı',
+    ], 201);
+}
+
+function respondWithForm($user, $form)
+{
+    $fields = Field::where('form_id', $form->id)
+        ->orderBy('sort_order')
+        ->get();
+
+    $meetingRequired = ['konum', 'toplanti_tarihi', 'toplanti_saati', 'tahmini_sure'];
+    $fieldsPayload = $fields->map(function ($field) use ($form, $meetingRequired) {
+        $options = [];
+
+        if (isset($field->options) && is_array($field->options)) {
+            $options = $field->options;
+        } else {
+            $options = $this->splitFieldOptions($this->canonicalFieldDefault($field), $field->type);
+        }
+
+        $optionLabels = $options;
+        if ($options && method_exists($field, 'getAttributeTranslated')) {
+            $translatedDefault = $field->getAttributeTranslated('default', $this['api']->alterApiRequestLocale());
+            $translatedOptions = $this->splitFieldOptions(is_string($translatedDefault) ? $translatedDefault : '', $field->type);
+            if (count($translatedOptions) === count($options)) {
+                $optionLabels = $translatedOptions;
+            }
+        }
+
+        return [
+            'id' => $field->id,
+            'key' => $field->key,
+            'label' => $field->label,
+            'type' => $field->type,
+            'required' => $form->code === 'toplanti-formu' && in_array($field->key, $meetingRequired, true),
+            'read_only' => (bool) ($field->read_only ?? false),
+            'default' => $this->canonicalFieldDefault($field),
+            'options' => $options,
+            'option_labels' => $optionLabels,
+            'sort_order' => $field->sort_order ?? null,
+        ];
+    });
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'form' => [
+            'id' => $form->id,
+            'code' => $form->code,
+            'title' => $form->title,
+            'description' => $form->description,
+            'requires_approval' => $this->formRequiresApproval($form),
+            'static_fields' => $this->buildStaticFields($user, $form),
+            'fields' => $fieldsPayload,
+            'can_submit' => $this->userCanSubmitToForm($user, $form),
+            'can_approve' => $this->userCanApproveForm($user, $form),
+        ],
+    ]);
+}
+
+function handleSubmission($user, $form)
+{
+    if (!$this->userCanSubmitToForm($user, $form)) {
+        return $this['api']->alterApiError('Bu form için gönderim yetkiniz yok', 403);
+    }
+
+    $payload = json_decode(Request::getContent(), true);
+
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $fieldsData = $payload['fields'] ?? [];
+
+    if (!is_array($fieldsData)) {
+        return $this['api']->alterApiError('fields alanı geçersiz', 422);
+    }
+
+    if ($error = $this->meetingSubmissionError($form, $fieldsData)) {
+        return $this['api']->alterApiError($error, 422);
+    }
+
+    DB::beginTransaction();
+
+    try {
+        $submission = new Submission();
+        $submission->form_id = $form->id;
+        $submission->user_id = $user->id;
+        $submission->submitted_at = now();
+        $submission->status = 'pending';
+        $submission->form_number = $this->generateFormNumber($form->id);
+        $submission->save();
+
+        $staticFields = $this->buildStaticFields($user, $form);
+
+        foreach ($staticFields as $staticField) {
+            $value = $payload[$staticField['key']] ?? $staticField['default'];
+
+            if (is_null($value) && $staticField['required']) {
+                throw new \Exception($staticField['label'] . ' alanı zorunludur.');
+            }
+
+            $record = new Record();
+            $record->submission_id = $submission->id;
+            $record->field_id = null;
+            $record->field_name = $staticField['label'];
+            $record->user_id = $user->id;
+            $record->value = $value;
+            $record->save();
+        }
+
+        $formFields = Field::where('form_id', $form->id)->get();
+
+        foreach ($formFields as $field) {
+            $value = $fieldsData[$field->key] ?? null;
+
+            if (is_array($value)) {
+                $value = implode(', ', $value);
+            }
+
+            $record = new Record();
+            $record->submission_id = $submission->id;
+            $record->field_id = $field->id;
+            $record->field_name = $field->label;
+            $record->user_id = $user->id;
+            $record->value = $value;
+            $record->save();
+        }
+
+        $approvers = Approver::where('form_id', $form->id)->get();
+        if ($approvers->isEmpty()) {
+            $submission->status = 'approved';
+            $submission->save();
+        }
+
+        $submission->load('records', 'user');
+
+        if (in_array($form->code, ['izin-formu', 'seyahat-formu', 'toplanti-formu'], true) && $submission->status === 'approved') {
+            $this->createCalendarEventIfNeeded($form, $submission);
+        }
+
+        $link = '/submissions/' . $submission->id;
+        $submitterName = trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) ?: 'Personel';
+        $summary = $submitterName . ' «' . $form->title . '» formunu gönderdi.';
+        if ($form->code === 'toplanti-formu') {
+            $when = trim(($fieldsData['toplanti_tarihi'] ?? '') . ' ' . ($fieldsData['toplanti_saati'] ?? ''));
+            $where = trim((string) ($fieldsData['konum'] ?? ''));
+            $summary = $submitterName . ' bir toplantı bildirdi: ' . trim($where . ' ' . $when);
+            if (mb_strtolower($where) === 'zoom' && !empty($fieldsData['zoom_linki'])) {
+                $summary .= ' ' . trim((string) $fieldsData['zoom_linki']);
+            }
+        }
+        $this->notifyFormParties($form, 'recipients', 'Yeni form başvurusu', $summary, $link);
+        if ($submission->status === 'pending') {
+            $this->notifyFormParties($form, 'approvers', 'Onay bekleyen başvuru', $summary, $link);
+        }
+
+        DB::commit();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Form başarıyla gönderildi.',
+            'submission' => [
+                'id' => $submission->id,
+                'form_number' => $submission->form_number,
+                'status' => $submission->status,
+                'submitted_at' => optional($submission->submitted_at)->toAtomString(),
+            ],
+        ], 201);
+    } catch (\Exception $e) {
+        DB::rollBack();
+
+        return $this['api']->alterApiError('Form gönderimi sırasında bir hata oluştu: ' . $e->getMessage(), 500);
+    }
+}
+
+function handleSubmissionsIndex($user)
+{
+    $includeArchived = filter_var(Request::get('include_archived'), FILTER_VALIDATE_BOOL);
+    $archivedOnly = filter_var(Request::get('archived_only'), FILTER_VALIDATE_BOOL);
+
+    $myQuery = Submission::with(['form', 'user'])->where('user_id', $user->id);
+    $this->applySubmissionArchiveScope($myQuery, $archivedOnly, $includeArchived);
+
+    $mySubmissions = $myQuery
+        ->orderByDesc('submitted_at')
+        ->get()
+        ->filter(function ($submission) {
+            return (bool) $submission->form;
+        })
+        ->map(function ($submission) use ($user) {
+            return $this->formatSubmissionListItem($submission, false, $user);
+        })
+        ->values();
+
+    $approverFormIds = Approver::where('type', 'user')
+        ->where('user_id', $user->id)
+        ->pluck('form_id');
+
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+
+    if (!empty($groupIds)) {
+        $approverFormIds = $approverFormIds->merge(
+            Approver::where('type', 'group')
+                ->whereIn('group_id', $groupIds)
+                ->pluck('form_id')
+        );
+    }
+
+    $approverFormIds = $approverFormIds->unique()->filter();
+    $pendingApprovals = collect();
+
+    if ($approverFormIds->isNotEmpty()) {
+        $approvalQuery = Submission::with(['form', 'user'])
+            ->whereIn('form_id', $approverFormIds)
+            ->where('user_id', '!=', $user->id);
+
+        if ($archivedOnly) {
+            $this->applySubmissionArchiveScope($approvalQuery, true, false);
+        } else {
+            $approvalQuery->where('status', 'pending');
+            if (!$includeArchived) {
+                $this->applySubmissionArchiveScope($approvalQuery, false, false);
+            }
+        }
+
+        $pendingApprovals = $approvalQuery
+            ->orderByDesc('submitted_at')
+            ->get()
+            ->filter(function ($submission) {
+                return (bool) $submission->form;
+            })
+            ->map(function ($submission) use ($user) {
+                return $this->formatSubmissionListItem($submission, true, $user);
+            })
+            ->values();
+    }
+
+    $myActions = Approval::with(['submission.form', 'submission.user'])
+        ->where('approver_id', (int) $user->id)
+        ->orderByDesc('approved_at')
+        ->orderByDesc('id')
+        ->get()
+        ->map(function ($approval) use ($user) {
+            $submission = $approval->submission;
+            if (!$submission || !$submission->form) {
+                return null;
+            }
+
+            $item = $this->formatSubmissionListItem($submission, true, $user);
+            if (!$item) {
+                return null;
+            }
+
+            $item['my_action'] = [
+                'status' => $approval->status,
+                'note' => $approval->note,
+                'approved_at' => optional($approval->approved_at)->toAtomString(),
+            ];
+
+            return $item;
+        })
+        ->filter()
+        ->unique('id')
+        ->values();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'submissions' => [
+            'mine' => $mySubmissions,
+            'pending_approvals' => $pendingApprovals,
+            'my_actions' => $myActions,
+        ],
+    ]);
+}
+
+function handleSubmissionDetail($user, $submissionId, $method)
+{
+    $submission = Submission::with(['form', 'user', 'records'])->find($submissionId);
+
+    if (!$submission) {
+        return $this['api']->alterApiError('Başvuru bulunamadı', 404);
+    }
+
+    if (!$this->userCanViewSubmission($user, $submission)) {
+        return $this['api']->alterApiError('Bu başvuruya erişim yetkiniz yok', 403);
+    }
+
+    if ($method === 'GET') {
+        return $this->respondWithSubmission($user, $submission);
+    }
+
+    if ($method === 'POST') {
+        return $this->handleSubmissionAction($user, $submission);
+    }
+
+    return $this['api']->alterApiError('Desteklenmeyen HTTP yöntemi', 405);
+}
+
+function respondWithSubmission($user, $submission)
+{
+    $records = $submission->records->map(function ($record) {
+        return [
+            'id' => $record->id,
+            'field_name' => $record->field_name,
+            'value' => $record->value,
+        ];
+    });
+
+    $approvals = Approval::where('submission_id', $submission->id)
+        ->orderBy('approved_at')
+        ->get()
+        ->map(function ($approval) {
+            return [
+                'id' => $approval->id,
+                'approver_id' => $approval->approver_id,
+                'status' => $approval->status,
+                'note' => $approval->note,
+                'approved_at' => optional($approval->approved_at)->toAtomString(),
+            ];
+        });
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'submission' => [
+            'id' => $submission->id,
+            'form' => [
+                'id' => $submission->form->id,
+                'code' => $submission->form->code,
+                'title' => $submission->form->title,
+            ],
+            'form_number' => $submission->form_number,
+            'status' => $submission->status,
+            'is_archived' => $this->submissionIsArchived($submission),
+            'submitted_at' => optional($submission->submitted_at)->toAtomString(),
+            'user' => [
+                'id' => $submission->user->id,
+                'first_name' => $submission->user->first_name,
+                'last_name' => $submission->user->last_name,
+                'email' => $submission->user->email,
+            ],
+            'records' => $records,
+            'fields' => $records->pluck('value', 'field_name'),
+            'approvals' => $approvals,
+            'can_approve' => $this->userCanApproveForm($user, $submission->form)
+                && $submission->status === 'pending'
+                && !$this->submissionIsArchived($submission),
+            'can_archive' => !$this->submissionIsArchived($submission) && (
+                (int) $submission->user_id === (int) $user->id
+                || $this->userCanApproveForm($user, $submission->form)
+            ),
+            'can_cancel' => $this->userCanApproveForm($user, $submission->form)
+                || ((int) $submission->user_id === (int) $user->id && $submission->status === 'pending'),
+        ],
+    ]);
+}
+
+function handleSubmissionAction($user, $submission)
+{
+    $payload = json_decode(Request::getContent(), true);
+
+    if (!is_array($payload)) {
+        return $this['api']->alterApiError('Geçersiz JSON isteği', 400);
+    }
+
+    $action = strtolower($payload['action'] ?? '');
+    $note = $payload['note'] ?? null;
+
+    if (!$action) {
+        return $this['api']->alterApiError('action alanı zorunludur', 422);
+    }
+
+    if (!in_array($action, ['approve', 'reject', 'cancel', 'archive'], true)) {
+        return $this['api']->alterApiError('Geçersiz action değeri', 422);
+    }
+
+    $isOwner = (int) $submission->user_id === (int) $user->id;
+    $isApprover = $this->userCanApproveForm($user, $submission->form);
+
+    if ($action === 'archive') {
+        if (!$isOwner && !$isApprover) {
+            return $this['api']->alterApiError('Bu işlem için yetkiniz yok', 403);
+        }
+
+        $submission->is_archived = true;
+        $submission->archived_at = now();
+        $submission->save();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Başvuru arşivlendi.',
+            'submission' => [
+                'id' => $submission->id,
+                'status' => $submission->status,
+                'is_archived' => true,
+                'updated_at' => optional($submission->updated_at)->toAtomString(),
+            ],
+        ]);
+    }
+
+    if ($action === 'cancel') {
+        if (!$isOwner && !$isApprover) {
+            return $this['api']->alterApiError('Bu işlem için yetkiniz yok', 403);
+        }
+        if ($isOwner && !$isApprover && $submission->status !== 'pending') {
+            return $this['api']->alterApiError('Yalnızca bekleyen başvurular iptal edilebilir', 409);
+        }
+    } elseif (!$isApprover) {
+        return $this['api']->alterApiError('Bu işlem için yetkiniz yok', 403);
+    }
+
+    if ($submission->status !== 'pending' && $action !== 'cancel') {
+        return $this['api']->alterApiError('Yalnızca bekleyen başvurular üzerinde işlem yapılabilir', 409);
+    }
+
+    try {
+        switch ($action) {
+            case 'approve':
+                $this->transitionSubmission($submission, $user, 'approved', $note);
+                $message = 'Başvuru başarıyla onaylandı.';
+                break;
+
+            case 'reject':
+                $this->transitionSubmission($submission, $user, 'rejected', $note);
+                $message = 'Başvuru reddedildi.';
+                break;
+
+            case 'cancel':
+                $this->transitionSubmission($submission, $user, 'cancelled', $note);
+                $message = 'Başvuru iptal edildi.';
+                break;
+        }
+    } catch (\Exception $e) {
+        return $this['api']->alterApiError('İşlem sırasında bir hata oluştu: ' . $e->getMessage(), 500);
+    }
+
+    $submission->refresh()->load(['form', 'user', 'records']);
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => $message,
+        'submission' => [
+            'id' => $submission->id,
+            'status' => $submission->status,
+            'is_archived' => (bool) $submission->is_archived,
+            'updated_at' => optional($submission->updated_at)->toAtomString(),
+        ],
+    ]);
+}
+
+function transitionSubmission($submission, $user, $status, $note = null)
+{
+    DB::beginTransaction();
+
+    try {
+        $submission->status = $status;
+
+        if ($status === 'cancelled') {
+            $submission->is_archived = true;
+            $submission->archived_at = now();
+        }
+
+        $submission->save();
+
+        // İptal bir onay kaydı üretmez, yalnızca arşivler
+        if ($status !== 'cancelled') {
+            $approval = new Approval();
+            $approval->submission_id = $submission->id;
+            $approval->approver_id = $user->id;
+            $approval->status = $status;
+            $approval->note = $note;
+            $approval->approved_at = now();
+            $approval->save();
+        }
+
+        if ($status === 'approved' && in_array($submission->form->code, ['izin-formu', 'seyahat-formu', 'toplanti-formu'], true)) {
+            $submission->loadMissing('records', 'user');
+            $this->createCalendarEventIfNeeded($submission->form, $submission);
+        }
+
+        $submission->loadMissing('form', 'user', 'records.field');
+        $link = '/submissions/' . $submission->id;
+        $titles = [
+            'approved' => 'Başvuru onaylandı',
+            'rejected' => 'Başvuru reddedildi',
+            'cancelled' => 'Başvuru iptal edildi',
+        ];
+        $title = $titles[$status] ?? 'Başvuru güncellendi';
+        $formTitle = $submission->form->title ?? 'Form';
+        $submitterName = trim(($submission->user->first_name ?? '') . ' ' . ($submission->user->last_name ?? '')) ?: 'Personel';
+        $body = $submitterName . ' «' . $formTitle . '»';
+        if ($status === 'approved') {
+            $range = $this->submissionDateRangeLabel($submission);
+            if ($range !== '') {
+                $body .= ' (' . $range . ')';
+            }
+        }
+        if ($note) {
+            $body .= ': ' . $note;
+        }
+        if ((int) $submission->user_id !== (int) $user->id) {
+            $this->notifyUser((int) $submission->user_id, $title, $body, $link);
+        }
+        if ($submission->form) {
+            $this->notifyFormParties($submission->form, 'recipients', $title, $body, $link, [(int) $user->id]);
+        }
+
+        DB::commit();
+    } catch (\Exception $e) {
+        DB::rollBack();
+        throw $e;
+    }
+}
+
+function applySubmissionArchiveScope($query, $archivedOnly, $includeArchived)
+{
+    if ($archivedOnly) {
+        $query->where(function ($inner) {
+            $inner->where('is_archived', 1)
+                ->orWhere('is_archived', true)
+                ->orWhereNotNull('archived_at');
+        });
+        return;
+    }
+
+    if ($includeArchived) {
+        return;
+    }
+
+    $query->where(function ($inner) {
+        $inner->whereNull('is_archived')
+            ->orWhere('is_archived', 0)
+            ->orWhere('is_archived', false);
+    })->whereNull('archived_at');
+}
+
+function submissionIsArchived($submission)
+{
+    return (bool) $submission->is_archived || $submission->archived_at !== null;
+}
+
+function formatSubmissionListItem($submission, $includeUser = false, $viewer = null)
+{
+    if (!$submission->form) {
+        return null;
+    }
+
+    $item = [
+        'id' => $submission->id,
+        'form' => [
+            'id' => $submission->form->id,
+            'code' => $submission->form->code,
+            'title' => $submission->form->title,
+        ],
+        'form_number' => $submission->form_number,
+        'status' => $submission->status,
+        'is_archived' => $this->submissionIsArchived($submission),
+        'submitted_at' => optional($submission->submitted_at)->toAtomString(),
+        'updated_at' => optional($submission->updated_at)->toAtomString(),
+    ];
+
+    if ($viewer) {
+        $archived = $this->submissionIsArchived($submission);
+        $item['can_approve'] = $this->userCanApproveForm($viewer, $submission->form)
+            && $submission->status === 'pending'
+            && !$archived;
+        $item['can_archive'] = !$archived && (
+            (int) $submission->user_id === (int) $viewer->id
+            || $this->userCanApproveForm($viewer, $submission->form)
+        );
+        $item['can_cancel'] = $this->userCanApproveForm($viewer, $submission->form)
+            || ((int) $submission->user_id === (int) $viewer->id && $submission->status === 'pending');
+    }
+
+    if ($includeUser && $submission->user) {
+        $item['user'] = [
+            'id' => $submission->user->id,
+            'first_name' => $submission->user->first_name,
+            'last_name' => $submission->user->last_name,
+            'email' => $submission->user->email,
+        ];
+    }
+
+    return $item;
+}
+
+function visibleSubmissionsForExport($user)
+{
+    $mine = Submission::with(['form', 'user'])->where('user_id', $user->id)->get();
+
+    $approverFormIds = Approver::where('type', 'user')->where('user_id', $user->id)->pluck('form_id');
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    if (!empty($groupIds)) {
+        $approverFormIds = $approverFormIds->merge(
+            Approver::where('type', 'group')->whereIn('group_id', $groupIds)->pluck('form_id')
+        );
+    }
+    $approverFormIds = $approverFormIds->unique()->filter();
+
+    $others = collect();
+    if ($approverFormIds->isNotEmpty() || $this['api']->alterApiUserIsFormManager($user)) {
+        $query = Submission::with(['form', 'user']);
+        if (!$this['api']->alterApiUserIsFormManager($user) && $approverFormIds->isNotEmpty()) {
+            $query->whereIn('form_id', $approverFormIds);
+        }
+        $others = $query->get();
+    }
+
+    return $mine->concat($others)->unique('id')->sortByDesc('submitted_at')->values();
+}
+
+function handleSubmissionsExport($user)
+{
+    $ticket = $this['api']->alterApiIssueDownloadTicket($user, [
+        'resource' => 'form_export',
+    ]);
+    if ($ticket instanceof JsonResponse) {
+        return $ticket;
+    }
+
+    return \Redirect::to($ticket['url']);
+}
+
+function handleSubmissionPdf($user, $submissionId)
+{
+    $ticket = $this['api']->alterApiIssueDownloadTicket($user, [
+        'resource' => 'form_pdf',
+        'id' => (int) $submissionId,
+    ]);
+    if ($ticket instanceof JsonResponse) {
+        return $ticket;
+    }
+
+    return \Redirect::to($ticket['url']);
+}
+
+function canonicalFieldDefault($field)
+{
+    $attributes = method_exists($field, 'getAttributes') ? $field->getAttributes() : [];
+    if (is_array($attributes) && array_key_exists('default', $attributes) && $attributes['default'] !== null) {
+        return (string) $attributes['default'];
+    }
+
+    return (string) ($field->default ?? '');
+}
+
+function splitFieldOptions($value, $type)
+{
+    if (!is_string($value) || !in_array($type, ['checkbox-group', 'radio', 'select'], true)) {
+        return [];
+    }
+
+    return array_values(array_filter(array_map('trim', explode(',', $value)), function ($item) {
+        return $item !== '';
+    }));
+}
+
+function staticFieldLabels()
+{
+    $locale = $this['api']->alterApiRequestLocale();
+    $packs = [
+        'en' => [
+            'tarih' => 'Date',
+            'saat' => 'Time',
+            'personel_adi_soyadi' => 'Name Surname',
+            'personel_gorevi' => 'Occupation',
+        ],
+        'ru' => [
+            'tarih' => 'Дата',
+            'saat' => 'Время',
+            'personel_adi_soyadi' => 'Имя и фамилия',
+            'personel_gorevi' => 'Должность',
+        ],
+        'ur' => [
+            'tarih' => 'تاریخ',
+            'saat' => 'وقت',
+            'personel_adi_soyadi' => 'پورا نام',
+            'personel_gorevi' => 'عہدہ',
+        ],
+    ];
+
+    if (isset($packs[$locale])) {
+        return $packs[$locale];
+    }
+
+    return [
+        'tarih' => 'Tarih',
+        'saat' => 'Saat',
+        'personel_adi_soyadi' => 'Adı Soyadı',
+        'personel_gorevi' => 'Görevi',
+    ];
+}
+
+function buildStaticFields($user, $form)
+{
+    $jobTitle = data_get($user, 'parsedData.job_title') ?? ($user->title ?? '');
+    $now = Carbon::now();
+    $labels = $this->staticFieldLabels();
+
+    if ($form->id < 9 || $form->code === 'toplanti-formu') {
+        return [
+            [
+                'key' => 'tarih',
+                'label' => $labels['tarih'],
+                'type' => 'date',
+                'default' => $now->format('Y-m-d'),
+                'required' => true,
+                'read_only' => true,
+            ],
+            [
+                'key' => 'saat',
+                'label' => $labels['saat'],
+                'type' => 'time',
+                'default' => $now->format('H:i'),
+                'required' => true,
+                'read_only' => true,
+            ],
+            [
+                'key' => 'personel_adi_soyadi',
+                'label' => $labels['personel_adi_soyadi'],
+                'type' => 'text',
+                'default' => trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')),
+                'required' => true,
+                'read_only' => true,
+            ],
+            [
+                'key' => 'personel_gorevi',
+                'label' => $labels['personel_gorevi'],
+                'type' => 'text',
+                'default' => $jobTitle,
+                'required' => true,
+                'read_only' => true,
+            ],
+        ];
+    }
+
+    return [
+        ['key' => 'tarih', 'label' => $labels['tarih'], 'type' => 'text', 'default' => '', 'required' => false, 'read_only' => false],
+        ['key' => 'saat', 'label' => $labels['saat'], 'type' => 'text', 'default' => '', 'required' => false, 'read_only' => false],
+        ['key' => 'personel_adi_soyadi', 'label' => $labels['personel_adi_soyadi'], 'type' => 'text', 'default' => '', 'required' => false, 'read_only' => false],
+        ['key' => 'personel_gorevi', 'label' => $labels['personel_gorevi'], 'type' => 'text', 'default' => '', 'required' => false, 'read_only' => false],
+    ];
+}
+
+function userCanViewSubmission($user, $submission)
+{
+    if (!$user || !$submission) {
+        return false;
+    }
+
+    if ((int) $submission->user_id === (int) $user->id) {
+        return true;
+    }
+
+    return $this->userHasAccessToForm($user, $submission->form);
+}
+
+function userHasAccessToForm($user, $form)
+{
+    return $this->userCanSubmitToForm($user, $form)
+        || $this->userCanApproveForm($user, $form)
+        || $this->userIsRecipientOfForm($user, $form);
+}
+
+function userCanSubmitToForm($user, $form)
+{
+    if (!$user || !$form) {
+        return false;
+    }
+
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+
+    return $form->submitters()
+        ->where(function ($query) use ($user, $groupIds) {
+            $query->where(function ($userQuery) use ($user) {
+                $userQuery->where('user_id', $user->id)
+                    ->where(function ($typeQuery) {
+                        $typeQuery->where('type', 'user')->orWhereNull('type')->orWhere('type', '');
+                    });
+            });
+
+            if (!empty($groupIds)) {
+                $query->orWhere(function ($groupQuery) use ($groupIds) {
+                    $groupQuery->whereIn('group_id', $groupIds)
+                        ->where(function ($typeQuery) {
+                            $typeQuery->where('type', 'group')->orWhereNull('type')->orWhere('type', '');
+                        });
+                });
+            }
+        })
+        ->exists();
+}
+
+function userCanApproveForm($user, $form)
+{
+    if (!$user || !$form) {
+        return false;
+    }
+
+    $isUserApprover = Approver::where('form_id', $form->id)
+        ->where('type', 'user')
+        ->where('user_id', $user->id)
+        ->exists();
+
+    if ($isUserApprover) {
+        return true;
+    }
+
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+
+    if (empty($groupIds)) {
+        return false;
+    }
+
+    return Approver::where('form_id', $form->id)
+        ->where('type', 'group')
+        ->whereIn('group_id', $groupIds)
+        ->exists();
+}
+
+function userIsRecipientOfForm($user, $form)
+{
+    if (!$user || !$form) {
+        return false;
+    }
+
+    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+
+    if (method_exists($form, 'recipients')) {
+        if ($form->recipients()->where('type', 'user')->where('user_id', $user->id)->exists()) {
+            return true;
+        }
+
+        if (empty($groupIds)) {
+            return false;
+        }
+
+        return $form->recipients()
+            ->where('type', 'group')
+            ->whereIn('group_id', $groupIds)
+            ->exists();
+    }
+
+    if (Recipient::where('form_id', $form->id)->where('type', 'user')->where('user_id', $user->id)->exists()) {
+        return true;
+    }
+
+    if (empty($groupIds)) {
+        return false;
+    }
+
+    return Recipient::where('form_id', $form->id)
+        ->where('type', 'group')
+        ->whereIn('group_id', $groupIds)
+        ->exists();
+}
+
+function formRequiresApproval($form)
+{
+    if (!$form) {
+        return false;
+    }
+
+    if (isset($form->approvers_count)) {
+        return (int) $form->approvers_count > 0;
+    }
+
+    return Approver::where('form_id', $form->id)->exists();
+}
+
+function notifyUser($userId, $title, $body, $link)
+{
+    if (!$userId) {
+        return;
+    }
+
+    try {
+        if (!class_exists(\Livstag\UserManager\Models\Notification::class)) {
+            return;
+        }
+
+        if (!\Illuminate\Support\Facades\Schema::hasTable('livstag_usermanager_notifications')) {
+            return;
+        }
+
+        $note = new \Livstag\UserManager\Models\Notification();
+        $note->user_id = (int) $userId;
+        $note->type = 'form';
+        $note->title = $title;
+        $note->body = $body;
+        $note->link = $link;
+        $note->save();
+    } catch (\Exception $e) {
+        // Bildirim kaydı başvuruyu geri almaz
+    }
+}
+
+function notifyFormParties($form, $party, $title, $body, $link, array $exceptUserIds = [])
+{
+    if (!$form) {
+        return;
+    }
+
+    try {
+        $rows = $party === 'approvers'
+            ? Approver::where('form_id', $form->id)->get()
+            : Recipient::where('form_id', $form->id)->get();
+
+        $except = array_map('intval', $exceptUserIds);
+
+        foreach ($this->resolvePartyUserIds($rows) as $userId) {
+            if (in_array((int) $userId, $except, true)) {
+                continue;
+            }
+
+            $this->notifyUser($userId, $title, $body, $link);
+        }
+    } catch (\Exception $e) {
+        // Bildirim kaydı başvuruyu geri almaz
+    }
+}
+
+function resolvePartyUserIds($parties)
+{
+    $ids = [];
+
+    foreach ($parties as $party) {
+        $type = $party->type ?: ($party->user_id ? 'user' : ($party->group_id ? 'group' : ''));
+
+        if ($type === 'user' && $party->user_id) {
+            $ids[] = (int) $party->user_id;
+            continue;
+        }
+
+        if ($type === 'group' && $party->group_id) {
+            $groupUsers = User::whereHas('groups', function ($query) use ($party) {
+                $query->where('livstag_usermanager_groups.id', $party->group_id);
+            })->pluck('id');
+
+            foreach ($groupUsers as $id) {
+                $ids[] = (int) $id;
+            }
+        }
+    }
+
+    return array_values(array_unique($ids));
+}
+
+function generateFormNumber($formId)
+{
+    $form = Form::findOrFail($formId);
+
+    $prefix = mb_strtoupper(
+        collect(explode(' ', $form->title))
+            ->map(function ($word) {
+                return mb_substr($word, 0, 1);
+            })
+            ->implode('')
+    );
+
+    $lastSubmission = Submission::where('form_id', $formId)
+        ->whereNotNull('form_number')
+        ->orderByDesc('id')
+        ->first();
+
+    $lastNumber = 0;
+    if ($lastSubmission && preg_match('/(\d+)$/', $lastSubmission->form_number, $matches)) {
+        $lastNumber = (int) $matches[1];
+    }
+
+    return $prefix . '-' . str_pad($lastNumber + 1, 5, '0', STR_PAD_LEFT);
+}
+
+function submissionValueMap($submission)
+{
+    $map = [];
+    $submission->loadMissing('records.field');
+
+    foreach ($submission->records as $record) {
+        $value = trim((string) $record->value);
+        if ($value === '') {
+            continue;
+        }
+
+        $names = [
+            $record->field_name,
+            $record->field->key ?? null,
+            $record->field->label ?? null,
+        ];
+
+        foreach ($names as $name) {
+            $name = trim((string) $name);
+            if ($name !== '') {
+                $map[$name] = $value;
+            }
+        }
+    }
+
+    return $map;
+}
+
+function firstMappedValue(array $map, array $names)
+{
+    foreach ($names as $name) {
+        if (isset($map[$name]) && $map[$name] !== '') {
+            return $map[$name];
+        }
+    }
+
+    return null;
+}
+
+function submissionDateRangeLabel($submission)
+{
+    $map = $this->submissionValueMap($submission);
+    $start = $this->firstMappedValue($map, [
+        'seyahat_baslangic_tarihi',
+        'izin_baslangic_tarihi',
+        'Seyahat Başlangıç Tarihi',
+        'İzin Başlangıç Tarihi',
+    ]);
+    $end = $this->firstMappedValue($map, [
+        'seyahat_bitis_tarihi',
+        'izin_bitis_tarihi',
+        'Seyahat Bitiş Tarihi',
+        'İzin Bitiş Tarihi',
+    ]);
+
+    if (!$start) {
+        return '';
+    }
+
+    return $end && $end !== $start ? ($start . ' – ' . $end) : $start;
+}
+
+function meetingSubmissionError($form, $fieldsData)
+{
+    if (!$form || $form->code !== 'toplanti-formu') {
+        return null;
+    }
+
+    $required = [
+        'konum' => 'Konum',
+        'toplanti_tarihi' => 'Toplantı tarihi',
+        'toplanti_saati' => 'Toplantı saati',
+        'tahmini_sure' => 'Tahmini süre',
+    ];
+
+    foreach ($required as $key => $label) {
+        if (trim((string) ($fieldsData[$key] ?? '')) === '') {
+            return $label . ' alanı zorunludur.';
+        }
+    }
+
+    if (mb_strtolower(trim((string) $fieldsData['konum'])) === 'zoom' && trim((string) ($fieldsData['zoom_linki'] ?? '')) === '') {
+        return 'Zoom toplantısı için bağlantı zorunludur.';
+    }
+
+    return null;
+}
+
+function meetingDurationMinutes($value)
+{
+    if (preg_match('/(\d+)/', (string) $value, $matches)) {
+        $minutes = (int) $matches[1];
+        if ($minutes > 0) {
+            return $minutes;
+        }
+    }
+
+    return 60;
+}
+
+function createMeetingCalendarEvent($form, $submission)
+{
+    $layer = $this['api']->alterApiFindCalendarLayer('toplanti');
+    if (!$layer) {
+        return;
+    }
+
+    $submission->loadMissing(['records.field', 'user']);
+    $map = $this->submissionValueMap($submission);
+    $date = $this->firstMappedValue($map, ['toplanti_tarihi', 'Toplantı tarihi']);
+    $time = $this->firstMappedValue($map, ['toplanti_saati', 'Toplantı saati']) ?: '09:00';
+    if (!$date) {
+        return;
+    }
+
+    try {
+        $startAt = Carbon::parse(trim($date . ' ' . $time), 'Europe/Istanbul');
+    } catch (\Exception $e) {
+        return;
+    }
+
+    $minutes = $this->meetingDurationMinutes($this->firstMappedValue($map, ['tahmini_sure', 'Tahmini süre']));
+    $endAt = $startAt->copy()->addMinutes($minutes);
+    $fullName = trim(($submission->user->first_name ?? '') . ' ' . ($submission->user->last_name ?? '')) ?: 'Personel';
+    $where = $this->firstMappedValue($map, ['konum', 'Konum']) ?: 'Toplantı';
+    $title = $where . ' toplantısı - ' . $fullName;
+    $marker = 'submission:' . $submission->id;
+
+    $exists = Event::where('layer_id', $layer->id)
+        ->where('description', 'like', $marker . '%')
+        ->exists();
+    if ($exists) {
+        return;
+    }
+
+    $lines = [$marker, 'Konum: ' . $where];
+    $detail = $this->firstMappedValue($map, ['konum_ayrintisi', 'Konum ayrıntısı']);
+    $zoom = $this->firstMappedValue($map, ['zoom_linki', 'Zoom bağlantısı']);
+    $note = $this->firstMappedValue($map, ['aciklama', 'Açıklama']);
+    if ($detail) {
+        $lines[] = $detail;
+    }
+    if ($zoom) {
+        $lines[] = $zoom;
+    }
+    $lines[] = 'Süre: ' . $minutes . ' dk';
+    if ($note) {
+        $lines[] = $note;
+    }
+
+    $event = new Event();
+    $event->layer_id = $layer->id;
+    $event->title = $title;
+    $event->start_at = $startAt;
+    $event->end_at = $endAt;
+    $event->all_day = false;
+    $event->description = implode("\n", $lines);
+    $event->save();
+}
+
+function createCalendarEventIfNeeded($form, $submission)
+{
+    if ($form->code === 'toplanti-formu') {
+        $this->createMeetingCalendarEvent($form, $submission);
+        return;
+    }
+
+    if (!in_array($form->code, ['izin-formu', 'seyahat-formu'], true)) {
+        return;
+    }
+
+    $kind = $form->code === 'izin-formu' ? 'izin' : 'seyahat';
+    $layer = $this['api']->alterApiFindCalendarLayer($kind);
+    if (!$layer) {
+        return;
+    }
+
+    $submission->loadMissing(['records.field', 'user']);
+    $map = $this->submissionValueMap($submission);
+    $start = $this->firstMappedValue($map, [
+        'seyahat_baslangic_tarihi',
+        'izin_baslangic_tarihi',
+        'Seyahat Başlangıç Tarihi',
+        'İzin Başlangıç Tarihi',
+    ]);
+    $end = $this->firstMappedValue($map, [
+        'seyahat_bitis_tarihi',
+        'izin_bitis_tarihi',
+        'Seyahat Bitiş Tarihi',
+        'İzin Bitiş Tarihi',
+    ]) ?: $start;
+
+    if (!$start) {
+        return;
+    }
+
+    try {
+        $startAt = Carbon::parse($start)->startOfDay();
+        $endAt = Carbon::parse($end)->endOfDay();
+    } catch (\Exception $e) {
+        return;
+    }
+
+    if ($endAt->lt($startAt)) {
+        $endAt = $startAt->copy()->endOfDay();
+    }
+
+    $fullName = trim(($submission->user->first_name ?? '') . ' ' . ($submission->user->last_name ?? '')) ?: 'Personel';
+    $title = $form->code === 'izin-formu' ? $fullName . ' İzinli' : $fullName . ' Seyahatte';
+    $marker = 'submission:' . $submission->id;
+
+    $exists = Event::where('layer_id', $layer->id)
+        ->where(function ($query) use ($marker, $title, $startAt) {
+            $query->where('description', $marker)
+                ->orWhere(function ($inner) use ($title, $startAt) {
+                    $inner->where('title', $title)->whereDate('start_at', $startAt->toDateString());
+                });
+        })
+        ->exists();
+    if ($exists) {
+        return;
+    }
+
+    $detail = $this->firstMappedValue($map, ['gidilecek_yer', 'Gidilecek Yer', 'izin_turu', 'İzin Türü']);
+    $note = $this->firstMappedValue($map, ['gerekce', 'Gerekçe', 'aciklama', 'Açıklama']);
+    $description = $marker;
+    if ($detail) {
+        $description .= "\n" . $detail;
+    }
+    if ($note) {
+        $description .= "\n" . $note;
+    }
+
+    $event = new Event();
+    $event->layer_id = $layer->id;
+    $event->title = $title;
+    $event->start_at = $startAt;
+    $event->end_at = $endAt;
+    $event->all_day = true;
+    $event->description = $description;
+    $event->save();
+}
+?>
+==

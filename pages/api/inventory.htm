@@ -1,0 +1,189 @@
+title = "API Inventory"
+url = "/api/inventory/:id?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\UserManager\Models\Inventory;
+use Livstag\UserManager\Models\User;
+
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, PATCH, DELETE, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $method = Request::method();
+    $rawId = trim((string) $this->param('id'));
+
+    try {
+        if ($rawId === '') {
+            return $this->handleCollection($user, $method);
+        }
+
+        if (!ctype_digit($rawId)) {
+            return $this['api']->alterApiError('Geçersiz envanter kimliği', 404);
+        }
+
+        return $this->handleItem($user, (int) $rawId, $method);
+    } catch (\Exception $e) {
+        return $this['api']->alterApiError('Inventory işlemi hatası: ' . $e->getMessage(), 500);
+    }
+}
+
+function handleCollection($user, $method)
+{
+    if ($method === 'GET') {
+        $canSeeAll = $this['api']->alterApiUserCanMaintainRecords($user);
+        $query = Inventory::whereNull('deleted_at')->orderBy('created_at', 'desc');
+        if (!$canSeeAll) {
+            $query->where('user_id', (int) $user->id);
+        }
+
+        $rows = $query->get();
+        $owners = $this->inventoryOwners($rows);
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'can_see_all' => $canSeeAll,
+            'inventories' => $rows->map(function ($inventory) use ($owners) {
+                return $this['api']->alterApiFormatInventory(
+                    $inventory,
+                    $owners->get((int) $inventory->user_id)
+                );
+            })->values(),
+        ]);
+    }
+
+    if ($method !== 'POST') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $input = $this['api']->alterApiParsePayload(true);
+
+    if (empty($input['name']) && empty($input['title'])) {
+        return $this['api']->alterApiError('Name veya title alanı gereklidir', 422);
+    }
+
+    $inventory = new Inventory();
+    $inventory->user_id = $user->id;
+    $inventory->name = trim((string) ($input['name'] ?? $input['title']));
+
+    if (isset($input['description']) && \Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
+        $inventory->description = trim((string) $input['description']);
+    }
+
+    if (Input::hasFile('photo')) {
+        $photoFile = Input::file('photo');
+        $allowedImageTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp'];
+        if (!in_array($photoFile->getMimeType(), $allowedImageTypes)) {
+            return $this['api']->alterApiError('Fotoğraf sadece JPEG, PNG, GIF veya WebP formatında olabilir', 422);
+        }
+        $inventory->photo = $photoFile;
+    }
+
+    $inventory->save();
+    $inventory->refresh();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Inventory başarıyla eklendi',
+        'inventory' => $this['api']->alterApiFormatInventory($inventory, $user),
+    ], 201);
+}
+
+function handleItem($user, $inventoryId, $method)
+{
+    $inventory = Inventory::where('id', $inventoryId)
+        ->whereNull('deleted_at')
+        ->first();
+
+    if (!$inventory) {
+        return $this['api']->alterApiError('Envanter kaydı bulunamadı', 404);
+    }
+
+    $isOwner = (int) $inventory->user_id === (int) $user->id;
+    $canRead = $isOwner
+        || $this['api']->alterApiUserCanMaintainRecords($user)
+        || $this['api']->alterApiUserIsOrgAdmin($user);
+
+    if (!$canRead) {
+        return $this['api']->alterApiError('Bu kayda erişim yetkiniz yok', 403);
+    }
+
+    if ($method !== 'GET' && !$this['api']->alterApiUserCanMaintainRecords($user)) {
+        return $this['api']->alterApiError('Bu işlem için Yönetim veya Bilgi İşlem grubu gereklidir', 403);
+    }
+
+    $owner = $inventory->user_id ? User::find((int) $inventory->user_id) : null;
+
+    if ($method === 'GET') {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'inventory' => $this['api']->alterApiFormatInventory($inventory, $owner),
+        ]);
+    }
+
+    if ($method === 'PATCH') {
+        $payload = $this['api']->alterApiParsePayload(true);
+
+        if (isset($payload['name'])) {
+            $inventory->name = trim((string) $payload['name']);
+        } elseif (isset($payload['title'])) {
+            $inventory->name = trim((string) $payload['title']);
+        }
+
+        if (array_key_exists('description', $payload) && \Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
+            $inventory->description = $payload['description'];
+        }
+
+        if (Input::hasFile('photo')) {
+            $inventory->photo = Input::file('photo');
+        }
+
+        $inventory->save();
+        $inventory->refresh();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'inventory' => $this['api']->alterApiFormatInventory($inventory, $owner),
+            'message' => 'Envanter güncellendi',
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        $inventory->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Envanter silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+
+function inventoryOwners($inventories)
+{
+    $ids = [];
+    foreach ($inventories as $inventory) {
+        if ($inventory->user_id) {
+            $ids[(int) $inventory->user_id] = true;
+        }
+    }
+
+    if (!$ids) {
+        return collect();
+    }
+
+    return User::whereIn('id', array_keys($ids))->get()->keyBy(function ($owner) {
+        return (int) $owner->id;
+    });
+}
+?>
+==

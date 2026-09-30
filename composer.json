@@ -1,0 +1,8 @@
+{
+  "name": "livstag/alter-portal-2026-api-theme",
+  "type": "october-theme",
+  "description": "Engineering Portal REST API theme for October CMS 1.x (engineering-portal-api.livstag.com)",
+  "require": {
+    "composer/installers": "~1.0"
+  }
+}

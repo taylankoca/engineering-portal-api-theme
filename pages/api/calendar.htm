@@ -1,0 +1,233 @@
+title = "API Calendar"
+url = "/api/calendar/:resource?/:id?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\EventManager\Models\Layer;
+use Livstag\EventManager\Models\Event;
+use Carbon\Carbon;
+
+/**
+ * /api/calendar                 → katmanlar + etkinlikler
+ * /api/calendar/layers          → katman listesi
+ * /api/calendar/events          → etkinlik listesi (opsiyonel from/to/layer_id)
+ * /api/calendar/events/:id      → tek etkinlik
+ */
+function onStart()
+{
+    if ($response = $this['api']->alterApiPreflight('GET, POST, DELETE, OPTIONS')) {
+        return $response;
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    $this['api']->alterApiApplyLocale();
+
+    if (!class_exists(Event::class) || !class_exists(Layer::class)) {
+        return $this['api']->alterApiError('Takvim eklentisi yüklü değil', 503);
+    }
+
+    $method = Request::method();
+    $resource = strtolower(trim((string) $this->param('resource')));
+    $id = trim((string) $this->param('id'));
+
+    if ($resource === '') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'layers' => $this->listLayers(),
+            'events' => $this->listEvents($user),
+        ]);
+    }
+
+    if ($resource === 'layers') {
+        if ($method !== 'GET') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'layers' => $this->listLayers(),
+        ]);
+    }
+
+    if ($resource === 'events') {
+        return $this->handleEvents($user, $method, $id);
+    }
+
+    return $this['api']->alterApiError('Bilinmeyen kaynak: ' . $resource, 404);
+}
+
+function colorForLayer($layer)
+{
+    return $this['api']->alterApiCalendarLayerColor($layer);
+}
+
+function listLayers()
+{
+    return Layer::orderBy('id')->get()->map(function ($layer) {
+        return $this['api']->alterApiFormatCalendarLayer($layer, $this->colorForLayer($layer));
+    })->values();
+}
+
+function listEvents($user)
+{
+    $query = Event::with('layer')->orderBy('start_at');
+
+    $layerId = Request::get('layer_id');
+    if ($layerId && ctype_digit((string) $layerId)) {
+        $query->where('layer_id', (int) $layerId);
+    }
+
+    $from = Request::get('from');
+    $to = Request::get('to');
+    if ($from) {
+        try {
+            $query->where(function ($inner) use ($from) {
+                $inner->whereNull('end_at')
+                    ->orWhere('end_at', '>=', Carbon::parse($from)->startOfDay());
+            });
+        } catch (\Exception $e) {
+            // ignore bad dates
+        }
+    }
+    if ($to) {
+        try {
+            $query->where('start_at', '<=', Carbon::parse($to)->endOfDay());
+        } catch (\Exception $e) {
+            // ignore
+        }
+    }
+
+    $events = $query->get();
+    if (!$this['api']->alterApiUserInManagementGroup($user)) {
+        $events = $events->filter(function ($event) use ($user) {
+            return $this->calendarEventVisibleToUser($event, $user);
+        })->values();
+    }
+
+    return $events->map(function ($event) {
+        $color = $event->layer
+            ? $this->colorForLayer($event->layer)
+            : $this['api']->alterApiCalendarLayerColor(null);
+
+        return $this['api']->alterApiFormatCalendarEvent($event, $color);
+    })->values();
+}
+
+function calendarEventVisibleToUser($event, $user)
+{
+    $slug = mb_strtolower(trim((string) ($event->layer->slug ?? '')));
+    if (in_array($slug, ['ozel-gun', 'ozelgun', 'toplanti'], true)) {
+        return true;
+    }
+
+    $name = trim(trim((string) ($user->first_name ?? '')) . ' ' . trim((string) ($user->last_name ?? '')));
+    if ($name === '') {
+        return false;
+    }
+
+    $title = trim((string) $event->title);
+    if ($title === $name . ' İzinli' || $title === $name . ' Seyahatte') {
+        return true;
+    }
+
+    $suffix = ' - ' . $name;
+
+    return mb_substr($title, -mb_strlen($suffix)) === $suffix;
+}
+
+function handleEvents($user, $method, $id)
+{
+    if ($id === '') {
+        if ($method === 'GET') {
+            return $this['api']->alterApiJson([
+                'success' => true,
+                'events' => $this->listEvents($user),
+            ]);
+        }
+
+        if ($method !== 'POST') {
+            return $this['api']->alterApiError('Method not allowed', 405);
+        }
+
+        if (!$this['api']->alterApiUserIsManagement($user) && !$this['api']->alterApiUserIsOrgAdmin($user)) {
+            return $this['api']->alterApiError('Etkinlik oluşturmak için yetkiniz yok', 403);
+        }
+
+        $payload = $this['api']->alterApiParsePayload();
+        $title = trim((string) ($payload['title'] ?? ''));
+        $start = $payload['start'] ?? $payload['start_at'] ?? null;
+        if ($title === '' || !$start) {
+            return $this['api']->alterApiError('title ve start alanları gereklidir', 422);
+        }
+
+        $layerId = (int) ($payload['layer_id'] ?? 4);
+        if (!Layer::find($layerId)) {
+            return $this['api']->alterApiError('Geçersiz layer_id', 422);
+        }
+
+        $event = new Event();
+        $event->layer_id = $layerId;
+        $event->title = $title;
+        $event->start_at = Carbon::parse($start);
+        $event->end_at = !empty($payload['end'] ?? $payload['end_at'] ?? null)
+            ? Carbon::parse($payload['end'] ?? $payload['end_at'])
+            : $event->start_at->copy()->endOfDay();
+        $event->all_day = !empty($payload['all_day']);
+        $event->description = $payload['description'] ?? null;
+        $event->save();
+        $event->load('layer');
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'event' => $this['api']->alterApiFormatCalendarEvent($event, $this->colorForLayer($event->layer)),
+            'message' => 'Etkinlik oluşturuldu',
+        ], 201);
+    }
+
+    if (!ctype_digit($id)) {
+        return $this['api']->alterApiError('Geçersiz etkinlik kimliği', 404);
+    }
+
+    $event = Event::with('layer')->find((int) $id);
+    if (!$event) {
+        return $this['api']->alterApiError('Etkinlik bulunamadı', 404);
+    }
+
+    if ($method === 'GET') {
+        if (!$this->calendarEventVisibleToUser($event, $user) && !$this['api']->alterApiUserInManagementGroup($user)) {
+            return $this['api']->alterApiError('Bu etkinliği görme yetkiniz yok', 403);
+        }
+
+        $color = $event->layer ? $this->colorForLayer($event->layer) : '#6c757d';
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'event' => $this['api']->alterApiFormatCalendarEvent($event, $color),
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        if (!$this['api']->alterApiUserIsManagement($user) && !$this['api']->alterApiUserIsOrgAdmin($user)) {
+            return $this['api']->alterApiError('Etkinlik silmek için yetkiniz yok', 403);
+        }
+        $event->delete();
+
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'message' => 'Etkinlik silindi',
+        ]);
+    }
+
+    return $this['api']->alterApiError('Method not allowed', 405);
+}
+?>
+==

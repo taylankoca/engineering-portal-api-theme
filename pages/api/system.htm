@@ -1,0 +1,238 @@
+title = "API System"
+url = "/api/system/:section?/:sub?"
+layout = "api"
+is_hidden = 0
+==
+<?php
+use Livstag\ProjectManager\Models\Project;
+use Livstag\ProjectManager\Models\Communication;
+use Livstag\ProjectManager\Models\Task;
+use Livstag\ProjectManager\Models\Tasklist;
+use Livstag\ProjectManager\Models\File as ProjectFile;
+use Livstag\UserManager\Models\User;
+use Livstag\FormManager\Models\Submission;
+use Carbon\Carbon;
+
+function onStart()
+{
+    $section = strtolower(trim((string) $this->param('section')));
+    $sub = strtolower(trim((string) $this->param('sub')));
+
+    if ($section === '') {
+        $section = 'health';
+    }
+
+    $allowedMethods = [
+        'health' => 'GET, OPTIONS',
+        'search' => 'GET, OPTIONS',
+        'audit' => 'GET, OPTIONS',
+        'webhooks' => 'POST, OPTIONS',
+    ];
+
+    if (!isset($allowedMethods[$section])) {
+        return $this['api']->alterApiError('Bilinmeyen bölüm: ' . $section, 404);
+    }
+
+    if ($response = $this['api']->alterApiPreflight($allowedMethods[$section])) {
+        return $response;
+    }
+
+    if (strpos($allowedMethods[$section], Request::method()) === false) {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    // Sağlık kontrolü kimlik doğrulaması olmadan çalışır
+    if ($section === 'health') {
+        return $this->handleHealth();
+    }
+
+    if ($section === 'webhooks') {
+        if ($sub !== '' && $sub !== 'incoming') {
+            return $this['api']->alterApiError('Bilinmeyen webhook: ' . $sub, 404);
+        }
+
+        return $this->handleIncomingWebhook();
+    }
+
+    $user = $this['api']->alterApiAuthenticate();
+    if ($user instanceof \Illuminate\Http\JsonResponse) {
+        return $user;
+    }
+
+    if ($section === 'search') {
+        return $this->handleSearch($user);
+    }
+
+    return $this->handleAudit($user);
+}
+
+function handleHealth()
+{
+    $dbOk = true;
+    $dbError = null;
+
+    try {
+        \Db::select('select 1 as ok');
+    } catch (\Exception $e) {
+        $dbOk = false;
+        $dbError = $e->getMessage();
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'health' => [
+            'status' => $dbOk ? 'ok' : 'degraded',
+            'version' => $this['api']->alterApiVersion(),
+            'environment' => config('app.env', 'production'),
+            'database' => [
+                'connected' => $dbOk,
+                'error' => $dbError,
+            ],
+            'timestamp' => now()->toAtomString(),
+        ],
+    ], $dbOk ? 200 : 503);
+}
+
+function handleSearch($user)
+{
+    $q = trim((string) Request::get('q', ''));
+    if ($q === '') {
+        return $this['api']->alterApiError('q parametresi gereklidir', 422);
+    }
+
+    $types = array_filter(array_map('trim', explode(',', (string) Request::get('types', 'projects,users,communications,files'))));
+    $projectIds = $this['api']->alterApiUserProjectIds($user);
+    $results = [];
+
+    if (in_array('projects', $types, true) && !empty($projectIds)) {
+        $results['projects'] = Project::whereIn('id', $projectIds)
+            ->where('name', 'like', '%' . $q . '%')
+            ->limit(20)
+            ->get(['id', 'name', 'slug', 'status'])
+            ->all();
+    }
+
+    if (in_array('users', $types, true)) {
+        $usersQuery = User::query();
+        $this['api']->alterApiScopeActiveUsers($usersQuery);
+        $results['users'] = $usersQuery
+            ->where(function ($inner) use ($q) {
+                $inner->where('first_name', 'like', '%' . $q . '%')
+                    ->orWhere('last_name', 'like', '%' . $q . '%')
+                    ->orWhere('email', 'like', '%' . $q . '%');
+            })
+            ->limit(20)
+            ->get()
+            ->map(function ($u) {
+                return $this['api']->alterApiSanitizeUser($u);
+            })
+            ->all();
+    }
+
+    if (in_array('communications', $types, true) && !empty($projectIds)) {
+        $results['communications'] = Communication::whereIn('project_id', $projectIds)
+            ->where('title', 'like', '%' . $q . '%')
+            ->limit(20)
+            ->get(['id', 'title', 'project_id', 'communicated_at'])
+            ->all();
+    }
+
+    if (in_array('files', $types, true) && !empty($projectIds)) {
+        $results['files'] = ProjectFile::whereIn('project_id', $projectIds)
+            ->where('title', 'like', '%' . $q . '%')
+            ->limit(20)
+            ->get(['id', 'title', 'project_id'])
+            ->all();
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'query' => $q,
+        'results' => $results,
+    ]);
+}
+
+function handleAudit($user)
+{
+    $entity = strtolower(trim((string) Request::get('entity', 'project')));
+    $entityId = (int) Request::get('id', 0);
+    $limit = min(100, max(1, (int) Request::get('limit', 30)));
+    $entries = [];
+
+    if ($entity === 'project' && $entityId) {
+        if (!$this['api']->alterApiUserCanAccessProject($user, $entityId)) {
+            return $this['api']->alterApiError('Bu projeye erişim yetkiniz yok', 403);
+        }
+
+        $project = Project::find($entityId);
+        if ($project) {
+            $entries[] = [
+                'action' => 'project.view',
+                'entity' => 'project',
+                'entity_id' => $project->id,
+                'summary' => $project->name,
+                'at' => optional($project->updated_at)->toAtomString(),
+            ];
+        }
+
+        $communications = Communication::where('project_id', $entityId)
+            ->orderBy('updated_at', 'desc')
+            ->limit($limit)
+            ->get();
+
+        foreach ($communications as $item) {
+            $entries[] = [
+                'action' => 'communication.updated',
+                'entity' => 'communication',
+                'entity_id' => $item->id,
+                'summary' => $item->title,
+                'at' => optional($item->updated_at)->toAtomString(),
+            ];
+        }
+
+        $tasklistIds = Tasklist::where('project_id', $entityId)->pluck('id');
+        $tasks = Task::whereIn('tasklist_id', $tasklistIds)
+            ->orderBy('updated_at', 'desc')
+            ->limit($limit)
+            ->get();
+
+        foreach ($tasks as $task) {
+            $entries[] = [
+                'action' => 'task.updated',
+                'entity' => 'task',
+                'entity_id' => $task->id,
+                'summary' => $task->name,
+                'at' => optional($task->updated_at)->toAtomString(),
+            ];
+        }
+    } elseif ($entity === 'submission' && $entityId) {
+        $submission = Submission::find($entityId);
+        if ($submission && (int) $submission->user_id === (int) $user->id) {
+            $entries[] = [
+                'action' => 'submission.view',
+                'entity' => 'submission',
+                'entity_id' => $submission->id,
+                'summary' => $submission->status,
+                'at' => optional($submission->updated_at)->toAtomString(),
+            ];
+        }
+    } else {
+        return $this['api']->alterApiError('entity ve id parametreleri gereklidir', 422);
+    }
+
+    usort($entries, function ($a, $b) {
+        return strcmp($b['at'] ?? '', $a['at'] ?? '');
+    });
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'audit' => array_slice($entries, 0, $limit),
+    ]);
+}
+
+function handleIncomingWebhook()
+{
+    return $this['api']->alterApiError('Yazışma API üzerinden oluşturulamaz', 405);
+}
+?>
+==
