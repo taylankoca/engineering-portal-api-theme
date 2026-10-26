@@ -313,6 +313,10 @@ function respondWithForm($user, $form)
             $options = $this->splitFieldOptions($this->canonicalFieldDefault($field), $field->type);
         }
 
+        if ($form->code === 'toplanti-formu' && $field->key === 'tahmini_sure') {
+            $options = $this->meetingDurationOptionValues($options);
+        }
+
         $optionLabels = $options;
         if ($options && method_exists($field, 'getAttributeTranslated')) {
             $translatedDefault = $field->getAttributeTranslated('default', $this['api']->alterApiRequestLocale());
@@ -320,6 +324,9 @@ function respondWithForm($user, $form)
             if (count($translatedOptions) === count($options)) {
                 $optionLabels = $translatedOptions;
             }
+        }
+        if ($form->code === 'toplanti-formu' && $field->key === 'tahmini_sure') {
+            $optionLabels = $this->meetingDurationOptionLabels($options, $this['api']->alterApiRequestLocale());
         }
 
         return [
@@ -444,9 +451,10 @@ function handleSubmission($user, $form)
                 $summary .= ' ' . trim((string) $fieldsData['zoom_linki']);
             }
         }
-        $this->notifyFormParties($form, 'recipients', 'Yeni form başvurusu', $summary, $link);
         if ($submission->status === 'pending') {
-            $this->notifyFormParties($form, 'approvers', 'Onay bekleyen başvuru', $summary, $link);
+            $this->notifyFormParties($form, 'approvers', 'Onay bekleyen başvuru', $summary, $link, [], 'action');
+        } else {
+            $this->notifyFormParties($form, 'recipients', 'Tamamlanan form', $summary, $link, [], 'info');
         }
 
         DB::commit();
@@ -491,7 +499,7 @@ function handleSubmissionsIndex($user)
         ->where('user_id', $user->id)
         ->pluck('form_id');
 
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
 
     if (!empty($groupIds)) {
         $approverFormIds = $approverFormIds->merge(
@@ -793,10 +801,12 @@ function transitionSubmission($submission, $user, $status, $note = null)
             $body .= ': ' . $note;
         }
         if ((int) $submission->user_id !== (int) $user->id) {
-            $this->notifyUser((int) $submission->user_id, $title, $body, $link);
+            $this->notifyUser((int) $submission->user_id, $title, $body, $link, 'action');
         }
         if ($submission->form) {
-            $this->notifyFormParties($submission->form, 'recipients', $title, $body, $link, [(int) $user->id]);
+            $except = [(int) $user->id, (int) $submission->user_id];
+            $this->notifyFormParties($submission->form, 'recipients', $title, $body, $link, $except, 'info');
+            $this->notifyFormParties($submission->form, 'approvers', 'Başvuru kapandı', $body, $link, [(int) $user->id], 'action');
         }
 
         DB::commit();
@@ -883,7 +893,7 @@ function visibleSubmissionsForExport($user)
     $mine = Submission::with(['form', 'user'])->where('user_id', $user->id)->get();
 
     $approverFormIds = Approver::where('type', 'user')->where('user_id', $user->id)->pluck('form_id');
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
     if (!empty($groupIds)) {
         $approverFormIds = $approverFormIds->merge(
             Approver::where('type', 'group')->whereIn('group_id', $groupIds)->pluck('form_id')
@@ -1062,7 +1072,7 @@ function userCanSubmitToForm($user, $form)
         return false;
     }
 
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
 
     return $form->submitters()
         ->where(function ($query) use ($user, $groupIds) {
@@ -1100,7 +1110,7 @@ function userCanApproveForm($user, $form)
         return true;
     }
 
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
 
     if (empty($groupIds)) {
         return false;
@@ -1118,7 +1128,7 @@ function userIsRecipientOfForm($user, $form)
         return false;
     }
 
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
 
     if (method_exists($form, 'recipients')) {
         if ($form->recipients()->where('type', 'user')->where('user_id', $user->id)->exists()) {
@@ -1162,34 +1172,20 @@ function formRequiresApproval($form)
     return Approver::where('form_id', $form->id)->exists();
 }
 
-function notifyUser($userId, $title, $body, $link)
+function notifyUser($userId, $title, $body, $link, $level = 'info')
 {
-    if (!$userId) {
+    if (!$userId || empty($this['api'])) {
         return;
     }
 
     try {
-        if (!class_exists(\Livstag\UserManager\Models\Notification::class)) {
-            return;
-        }
-
-        if (!\Illuminate\Support\Facades\Schema::hasTable('livstag_usermanager_notifications')) {
-            return;
-        }
-
-        $note = new \Livstag\UserManager\Models\Notification();
-        $note->user_id = (int) $userId;
-        $note->type = 'form';
-        $note->title = $title;
-        $note->body = $body;
-        $note->link = $link;
-        $note->save();
+        $this['api']->alterApiNotifyUser((int) $userId, 'form', $title, $body, $link, $level);
     } catch (\Exception $e) {
         // Bildirim kaydı başvuruyu geri almaz
     }
 }
 
-function notifyFormParties($form, $party, $title, $body, $link, array $exceptUserIds = [])
+function notifyFormParties($form, $party, $title, $body, $link, array $exceptUserIds = [], $level = 'info')
 {
     if (!$form) {
         return;
@@ -1207,7 +1203,7 @@ function notifyFormParties($form, $party, $title, $body, $link, array $exceptUse
                 continue;
             }
 
-            $this->notifyUser($userId, $title, $body, $link);
+            $this->notifyUser($userId, $title, $body, $link, $level);
         }
     } catch (\Exception $e) {
         // Bildirim kaydı başvuruyu geri almaz
@@ -1353,12 +1349,122 @@ function meetingSubmissionError($form, $fieldsData)
     return null;
 }
 
+function meetingDurationOptionValues($existing = [])
+{
+    $defaults = [
+        '30 dakika',
+        '60 dakika',
+        '90 dakika',
+        '120 dakika',
+        '180 dakika',
+        '240 dakika',
+        '300 dakika',
+        '360 dakika',
+        'Yarım gün',
+        'Tüm gün',
+    ];
+
+    $merged = [];
+    foreach (array_merge(is_array($existing) ? $existing : [], $defaults) as $option) {
+        $option = trim((string) $option);
+        if ($option === '' || in_array($option, $merged, true)) {
+            continue;
+        }
+        $merged[] = $option;
+    }
+
+    return $merged;
+}
+
+function meetingDurationOptionLabels($options, $locale = 'tr')
+{
+    $locale = strtolower((string) $locale);
+    $packs = [
+        'en' => [
+            '30 dakika' => '30 minutes',
+            '60 dakika' => '60 minutes',
+            '90 dakika' => '90 minutes',
+            '120 dakika' => '120 minutes',
+            '180 dakika' => '180 minutes',
+            '240 dakika' => '240 minutes',
+            '300 dakika' => '300 minutes',
+            '360 dakika' => '360 minutes',
+            'Yarım gün' => 'Half day',
+            'Tüm gün' => 'Full day',
+        ],
+        'ru' => [
+            '30 dakika' => '30 минут',
+            '60 dakika' => '60 минут',
+            '90 dakika' => '90 минут',
+            '120 dakika' => '120 минут',
+            '180 dakika' => '180 минут',
+            '240 dakika' => '240 минут',
+            '300 dakika' => '300 минут',
+            '360 dakika' => '360 минут',
+            'Yarım gün' => 'Полдня',
+            'Tüm gün' => 'Весь день',
+        ],
+        'ur' => [
+            '30 dakika' => '30 منٹ',
+            '60 dakika' => '60 منٹ',
+            '90 dakika' => '90 منٹ',
+            '120 dakika' => '120 منٹ',
+            '180 dakika' => '180 منٹ',
+            '240 dakika' => '240 منٹ',
+            '300 dakika' => '300 منٹ',
+            '360 dakika' => '360 منٹ',
+            'Yarım gün' => 'آدھا دن',
+            'Tüm gün' => 'پورا دن',
+        ],
+    ];
+
+    $map = $packs[$locale] ?? [];
+    return array_map(function ($option) use ($map) {
+        return $map[$option] ?? $option;
+    }, $options);
+}
+
+function meetingDurationNormalize($value)
+{
+    $raw = mb_strtolower(trim((string) $value), 'UTF-8');
+    $map = [
+        'ı' => 'i', 'İ' => 'i', 'I' => 'i',
+        'ş' => 's', 'Ş' => 's',
+        'ğ' => 'g', 'Ğ' => 'g',
+        'ü' => 'u', 'Ü' => 'u',
+        'ö' => 'o', 'Ö' => 'o',
+        'ç' => 'c', 'Ç' => 'c',
+    ];
+
+    return strtr($raw, $map);
+}
+
+function meetingDurationIsAllDay($value)
+{
+    $raw = $this->meetingDurationNormalize($value);
+    return strpos($raw, 'tum gun') !== false
+        || strpos($raw, 'full day') !== false
+        || strpos($raw, 'all day') !== false
+        || strpos($raw, 'ves den') !== false
+        || strpos($raw, 'pora den') !== false;
+}
+
 function meetingDurationMinutes($value)
 {
+    $raw = $this->meetingDurationNormalize($value);
+
+    if (strpos($raw, 'yarim') !== false || strpos($raw, 'half') !== false || strpos($raw, 'poldnya') !== false || strpos($raw, 'adha den') !== false) {
+        return 270;
+    }
+
+    if ($this->meetingDurationIsAllDay($value)) {
+        return 540;
+    }
+
     if (preg_match('/(\d+)/', (string) $value, $matches)) {
         $minutes = (int) $matches[1];
         if ($minutes > 0) {
-            return $minutes;
+            return min($minutes, 24 * 60);
         }
     }
 
@@ -1376,6 +1482,7 @@ function createMeetingCalendarEvent($form, $submission)
     $map = $this->submissionValueMap($submission);
     $date = $this->firstMappedValue($map, ['toplanti_tarihi', 'Toplantı tarihi']);
     $time = $this->firstMappedValue($map, ['toplanti_saati', 'Toplantı saati']) ?: '09:00';
+    $durationRaw = $this->firstMappedValue($map, ['tahmini_sure', 'Tahmini süre']);
     if (!$date) {
         return;
     }
@@ -1386,8 +1493,14 @@ function createMeetingCalendarEvent($form, $submission)
         return;
     }
 
-    $minutes = $this->meetingDurationMinutes($this->firstMappedValue($map, ['tahmini_sure', 'Tahmini süre']));
-    $endAt = $startAt->copy()->addMinutes($minutes);
+    $minutes = $this->meetingDurationMinutes($durationRaw);
+    $isAllDay = $this->meetingDurationIsAllDay($durationRaw);
+    if ($isAllDay) {
+        $startAt = $startAt->copy()->startOfDay();
+        $endAt = $startAt->copy()->endOfDay();
+    } else {
+        $endAt = $startAt->copy()->addMinutes($minutes);
+    }
     $fullName = trim(($submission->user->first_name ?? '') . ' ' . ($submission->user->last_name ?? '')) ?: 'Personel';
     $where = $this->firstMappedValue($map, ['konum', 'Konum']) ?: 'Toplantı';
     $title = $where . ' toplantısı - ' . $fullName;
@@ -1410,7 +1523,7 @@ function createMeetingCalendarEvent($form, $submission)
     if ($zoom) {
         $lines[] = $zoom;
     }
-    $lines[] = 'Süre: ' . $minutes . ' dk';
+    $lines[] = 'Süre: ' . (trim((string) $durationRaw) !== '' ? $durationRaw : ($minutes . ' dk'));
     if ($note) {
         $lines[] = $note;
     }
@@ -1420,7 +1533,7 @@ function createMeetingCalendarEvent($form, $submission)
     $event->title = $title;
     $event->start_at = $startAt;
     $event->end_at = $endAt;
-    $event->all_day = false;
+    $event->all_day = $isAllDay;
     $event->description = implode("\n", $lines);
     $event->save();
 }

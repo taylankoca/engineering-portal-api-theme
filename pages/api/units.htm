@@ -238,6 +238,7 @@ function formatUnit($unit)
     $unit->makeHidden(['data']);
     $unit->users->each(function ($unitUser) {
         $unitUser->makeHidden(['password', 'data']);
+        $unitUser->setAttribute('photo_url', $this['api']->alterApiFileUrl($unitUser->photo ?? null));
     });
     $unit->users = $unit->users
         ->sortBy(function ($unitUser) {

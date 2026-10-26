@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Engineering Portal API
-  version: 3.3.0
+  version: 3.4.0
   description: |
     `engineering-portal-api-theme` (October CMS) üzerinde sunulan JSON REST yüzeyi.
 
@@ -18,8 +18,8 @@ info:
     | `pages/api/forms.htm` | `/api/forms` | formlar, başvurular, arşiv, PDF, Excel |
     | `pages/api/calendar.htm` | `/api/calendar` | EventManager katmanları ve etkinlikler |
     | `pages/api/vehicles.htm` | `/api/vehicles` | filo ve rezervasyonlar |
-    | `pages/api/settings.htm` | `/api/settings` | profil, şifre, tercihler, bildirimler, geri bildirim |
-    | `pages/api/system.htm` | `/api/system` | health, search, audit (webhook 405) |
+    | `pages/api/settings.htm` | `/api/settings` | profil, şifre, tercihler, bildirimler, geri bildirim, yayındaki sürüm |
+    | `pages/api/system.htm` | `/api/system` | health, search, audit, request-logs (webhook 405) |
     | `pages/api/downloads.htm` | `/api/downloads` | tek kullanımlık indirme jetonu |
 
     Notlar:
@@ -31,16 +31,19 @@ info:
     - Taşeron rehberi (`/api/projects/subcontractors`) projesiz kontak kaydıdır. Proje sözleşmesi `POST /api/projects/{id}/subcontractors` ile aynı kayda bağ kurulur; firma kopyalanmaz.
     - Proje History tablosu `/api/projects/{id}/history` üzerindedir. `GET /api/system/audit` sentetik özet olarak kalır.
     - `/api/projects` altındaki **sayısal olmayan** ilk segment (`files`, `tasks`, `communications`, `subcontractors`, `worklogs`) proje bağımsız konsolide dökümdür: kullanıcının görebildiği tüm projeleri kapsar. Sayısal segment tek bir projeyi kapsar.
-    - Yazışma **hiçbir uçtan oluşturulamaz**. `GET` ile okunur; `POST /api/projects/communications`, `POST /api/system/webhooks` ve `POST /api/system/webhooks/incoming` 405 döner. Son iki yol aynı işleyicidir. Mevcut kaydın `PUT`/`PATCH` ve özet yenileme ayrıdır.
+    - Yazışma **hiçbir uçtan oluşturulamaz**. `GET` ile okunur; `POST /api/projects/communications`, `POST /api/system/webhooks` ve `POST /api/system/webhooks/incoming` 405 döner. Son iki yol aynı işleyicidir. Mevcut kaydın `PUT`/`PATCH` (alan güncelleme veya yalnız etiket) ve özet yenileme ayrıdır.
+    - Yazışma gövdesinde `tags` / `can_tag` döner; `status` sütunu etiket anahtarlarını tutar ve API yanıtında gizlenir. Yalnız `tags`/`tag_keys` ile `PUT`/`PATCH` yazışmayı görebilenlere (proje üyesi, yönetici, yönetim) açıktır. Diğer alan güncellemesi Yönetim grubu ister.
     - Dosya, yazışma, başvuru PDF ve başvuru dışa aktarma indirmeleri önce `302` ile `/api/downloads/{token}` adresine gider. Dosya gövdesi jetonun `GET` uçundadır; jeton 10 dakika ve tek kullanımlıktır.
     - Görev `status` alanı dışarıda `pending` / `in_progress` / `completed` / `cancelled` olarak map edilir (`open` → `pending`).
-    - `GET /api/settings` özetinde `unread_count` vardır; bildirim listesi `GET /api/settings/notifications` dizisidir.
+    - `GET /api/settings` özetinde `unread_count` vardır; bildirim listesi `GET /api/settings/notifications` dizisidir. `GET /api/settings/memberships` oturumdaki grup ve birimleri döner. `GET /api/settings/runtime` yayındaki eklenti ve API teması sürümü ile commit numarasını döner. `GET /api/settings/releases` versiyon metinlerini ve varsa öneren kişiyi döner.
     - `alterApiUserIsOrgAdmin` proje adminini kapsamaz; org admin izin/`manage_units`/`org_admin` veya birim pivot adminidir.
-    - Sürüm: `3.3.0` (`GET /`, `GET /api/system/health`, `alterApiVersion()`, bu dosya).
-    - `GET /api/auth/access` menü bayrağı döner. `vehicles` yalnızca kullanıcıda `admin` izni veya kodu/adı yönetim olan bir izin varsa doğrudur. Araç uçları bu izin yokken 403 döner. `correspondence`, kullanıcı 8001 Yönetim grubunda ya da slug/adı yönetim olan bir gruptaysa doğrudur. Yazışma `PUT`/`PATCH` bu grup yokken 403 döner.
-    - Üye ekleme/çıkarma ve taşeron bağlama/koparma yalnızca proje yöneticisi rolündeki kullanıcılara açıktır.
+    - Sürüm: `3.4.0` (`GET /`, `GET /api/system/health`, `alterApiVersion()`, bu dosya).
+    - `GET /api/auth/access` menü bayrağı döner. `vehicles` yalnızca kullanıcıda `admin` izni veya kodu/adı yönetim olan bir izin varsa doğrudur. Araç uçları bu izin yokken 403 döner. `correspondence`, kullanıcı 8001 Yönetim grubunda ya da slug/adı yönetim olan bir gruptaysa doğrudur. `subcontractors`, kullanıcı Yönetim grubunda, Bilgi Teknolojileri grubunda ya da herhangi bir projede yönetici (`admin`) ise doğrudur.
+    - Proje üyesi ekleme ve çıkarma yalnızca o projenin yöneticisine açıktır. Şantiye oluşturma, güncelleme, silme ve şantiye üyeliği de yalnızca o projenin yöneticisine açıktır. Taşeron rehberi yazma, projeye bağlama, bağ koparma ve sözleşme dosyası: o projenin yöneticisi, Yönetim veya Bilgi Teknolojileri. Rehberdeki oluşturma, güncelleme ve silme için herhangi bir projede yönetici olmak da yeterlidir.
+    - Şantiyeler `/api/projects/{id}/sites` altındadır. Alanlar `name` (zorunlu), `address`, `location`; `slug` adından üretilir ve proje içinde tektir. Şantiye üyesi rolü `manager` veya `member`dir ve kişi önce proje ekibinde olmalıdır. `GET /api/projects/{id}` yanıtına `sites` dizisi gömülür.
     - Yorum, çalışma kaydı, etkinlik ve dosya kayıtlarını kaydı oluşturan kullanıcı ya da proje yöneticisi düzenleyebilir.
-    - `/api/projects/{id}/work-plan`, `/api/projects/{id}/tasks` ile aynı Task/Tasklist verisinin düz görünümüdür.
+    - `/api/projects/{id}/work-plan` görev tablolarından bağımsızdır. Kalemler `livstag_projectmanager_work_items`, açıklama ve idare dönüşleri `livstag_projectmanager_work_item_entries` tablosundadır. Kayıt ekleme `POST .../work-plan/{item_id}/entries`, silme `DELETE .../entries/{entry_id}`.
+    - Proje yanıtında fiziksel ilerleme `physical_progress*` alanlarıyla iş programı ağırlıklarından hesaplanır; mali ilerleme ayrıdır.
     - `/api/forms/submissions` ayrılmış bir yoldur; `submissions` bir form kodu olarak kullanılamaz.
     - `/api/settings/preferences` değerleri `users.data` içinde `pref_*` anahtarlarıyla saklanır; ayrı tablo yoktur.
   contact:
@@ -577,9 +580,10 @@ paths:
           $ref: '#/components/responses/NotFound'
     put:
       tags: [Communications]
-      summary: Yazışma güncelle
+      summary: Yazışma güncelle veya etiketle
       description: |
-        Yalnızca 8001 Yönetim grubundaki veya slug/adı yönetim olan bir gruptaki kullanıcılar güncelleyebilir.
+        Yalnız `tags` / `tag_keys` gönderilirse yazışmayı görebilenler etiketleyebilir.
+        Diğer alanlar için Yönetim grubu gerekir. Yanıtta `available_tags` de döner.
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -604,6 +608,10 @@ paths:
                     type: string
                   communication:
                     $ref: '#/components/schemas/Communication'
+                  available_tags:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CommunicationTagOption'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -612,9 +620,10 @@ paths:
           $ref: '#/components/responses/NotFound'
     patch:
       tags: [Communications]
-      summary: Yazışma güncelle
+      summary: Yazışma güncelle veya etiketle
       description: |
-        Yalnızca 8001 Yönetim grubundaki veya slug/adı yönetim olan bir gruptaki kullanıcılar güncelleyebilir.
+        Yalnız `tags` / `tag_keys` gönderilirse yazışmayı görebilenler etiketleyebilir.
+        Diğer alanlar için Yönetim grubu gerekir. Yanıtta `available_tags` de döner.
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -639,6 +648,10 @@ paths:
                     type: string
                   communication:
                     $ref: '#/components/schemas/Communication'
+                  available_tags:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CommunicationTagOption'
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
@@ -1339,7 +1352,7 @@ paths:
   /api/projects/worklogs:
     get:
       tags: [Projects]
-      summary: Kendi çalışma kayıtları ve yöneticisi olduğu projelerdeki tüm kayıtlar
+      summary: Kendi çalışma kayıtları; proje yöneticisi, Yönetim veya Bilgi Teknolojileri ilgili projedeki tüm kayıtları görür
       x-status: implemented
       parameters:
         - name: q
@@ -1842,13 +1855,13 @@ paths:
   /api/projects/{id}/work-plan:
     get:
       tags: [WorkPlan]
-      summary: İş planı listesi
+      summary: İş programı listesi
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
       responses:
         '200':
-          description: İş planı maddeleri
+          description: İş programı maddeleri
           content:
             application/json:
               schema:
@@ -1867,7 +1880,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     post:
       tags: [WorkPlan]
-      summary: İş planı maddesi ekle
+      summary: İş programı maddesi ekle
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -1892,7 +1905,7 @@ paths:
           $ref: '#/components/responses/ValidationError'
     put:
       tags: [WorkPlan]
-      summary: İş planı maddesi güncelle
+      summary: İş programı maddesi güncelle
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -1923,7 +1936,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     patch:
       tags: [WorkPlan]
-      summary: İş planı maddesi güncelle
+      summary: İş programı maddesi güncelle
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -1954,7 +1967,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     delete:
       tags: [WorkPlan]
-      summary: İş planı maddesi sil
+      summary: İş programı maddesi sil
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -1989,6 +2002,86 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/WorkPlanItem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/projects/{id}/work-plan/{item_id}/entries:
+    post:
+      tags: [WorkPlan]
+      summary: İş programı kalemine kayıt ekle
+      description: |
+        `kind`: `note` (açıklama), `return` (idareden dönüş), `resubmit` (yeniden gönderim).
+        `note` için `body` zorunludur.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkPlanEntryWriteRequest'
+      responses:
+        '201':
+          description: Kayıt eklendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, item, message]
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  item:
+                    $ref: '#/components/schemas/WorkPlanItem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/projects/{id}/work-plan/{item_id}/entries/{entry_id}:
+    delete:
+      tags: [WorkPlan]
+      summary: İş programı kalem kaydını sil
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: entry_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Silindi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, item, message]
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  item:
+                    $ref: '#/components/schemas/WorkPlanItem'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
@@ -2037,7 +2130,7 @@ paths:
                       $ref: '#/components/schemas/InventoryItem'
     post:
       tags: [Inventory]
-      summary: Envanter ekle
+      summary: Envanter ekle (yalnızca Yönetim ve Bilgi Teknolojileri)
       x-status: implemented
       requestBody:
         required: true
@@ -2093,7 +2186,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     patch:
       tags: [Inventory]
-      summary: Envanter güncelle
+      summary: Envanter güncelle (yalnızca Yönetim ve Bilgi Teknolojileri)
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -2125,7 +2218,7 @@ paths:
           $ref: '#/components/responses/NotFound'
     delete:
       tags: [Inventory]
-      summary: Envanter sil
+      summary: Envanter sil (yalnızca Yönetim ve Bilgi Teknolojileri)
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -2293,6 +2386,360 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/projects/{id}/sites:
+    get:
+      tags: [Projects]
+      summary: Proje şantiyeleri
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+      responses:
+        '200':
+          description: Şantiyeler
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, sites]
+                properties:
+                  success: { type: boolean }
+                  sites:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSite'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          description: Şantiye tablosu henüz yok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorMessage'
+    post:
+      tags: [Projects]
+      summary: Şantiye ekle
+      description: Yalnızca proje yöneticisi. `slug` boşsa `name` üzerinden üretilir.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectSiteWriteRequest'
+      responses:
+        '201':
+          description: Şantiye eklendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, site, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  site:
+                    $ref: '#/components/schemas/ProjectSite'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/projects/{id}/sites/{site_id}:
+    get:
+      tags: [Projects]
+      summary: Şantiye
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      responses:
+        '200':
+          description: Şantiye
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, site]
+                properties:
+                  success: { type: boolean }
+                  site:
+                    $ref: '#/components/schemas/ProjectSite'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Projects]
+      summary: Şantiyeyi güncelle
+      description: Yalnızca proje yöneticisi. `PATCH` ile aynı gövde.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectSiteWriteRequest'
+      responses:
+        '200':
+          description: Şantiye güncellendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, site, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  site:
+                    $ref: '#/components/schemas/ProjectSite'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    patch:
+      tags: [Projects]
+      summary: Şantiyeyi güncelle
+      description: Yalnızca proje yöneticisi.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectSiteWriteRequest'
+      responses:
+        '200':
+          description: Şantiye güncellendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, site, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  site:
+                    $ref: '#/components/schemas/ProjectSite'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Projects]
+      summary: Şantiyeyi sil
+      description: Yalnızca proje yöneticisi. Yumuşak silme; şantiye üyeleri de kalkar.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      responses:
+        '200':
+          description: Şantiye silindi
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/projects/{id}/sites/{site_id}/members:
+    get:
+      tags: [Projects]
+      summary: Şantiye üyeleri
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      responses:
+        '200':
+          description: Üyeler
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, members]
+                properties:
+                  success: { type: boolean }
+                  members:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSiteMember'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Projects]
+      summary: Şantiyeye üye ekle
+      description: |
+        Yalnızca proje yöneticisi. `user_id` proje ekibinde olmalıdır.
+        `role` `manager` veya `member`; geçersiz değer `member` olur.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectSiteMemberWriteRequest'
+      responses:
+        '201':
+          description: Şantiye üyesi eklendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, member, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  member:
+                    $ref: '#/components/schemas/ProjectSiteMember'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/projects/{id}/sites/{site_id}/members/{member_id}:
+    get:
+      tags: [Projects]
+      summary: Şantiye üyesi
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+        - $ref: '#/components/parameters/siteMemberIdPath'
+      responses:
+        '200':
+          description: Üye
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, member]
+                properties:
+                  success: { type: boolean }
+                  member:
+                    $ref: '#/components/schemas/ProjectSiteMember'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Projects]
+      summary: Şantiye üyesi rolünü güncelle
+      description: Yalnızca proje yöneticisi. `PATCH` ile aynı gövde.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+        - $ref: '#/components/parameters/siteMemberIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role:
+                  type: string
+                  enum: [manager, member]
+      responses:
+        '200':
+          description: Şantiye üyesi güncellendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, member, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  member:
+                    $ref: '#/components/schemas/ProjectSiteMember'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Projects]
+      summary: Şantiye üyesi rolünü güncelle
+      description: Yalnızca proje yöneticisi.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+        - $ref: '#/components/parameters/siteMemberIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role:
+                  type: string
+                  enum: [manager, member]
+      responses:
+        '200':
+          description: Şantiye üyesi güncellendi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, member, message]
+                properties:
+                  success: { type: boolean }
+                  message: { type: string }
+                  member:
+                    $ref: '#/components/schemas/ProjectSiteMember'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Projects]
+      summary: Şantiye üyesini çıkar
+      description: Yalnızca proje yöneticisi. Proje ekibinden çıkarmaz.
+      x-status: implemented
+      parameters:
+        - $ref: '#/components/parameters/idPath'
+        - $ref: '#/components/parameters/siteIdPath'
+        - $ref: '#/components/parameters/siteMemberIdPath'
+      responses:
+        '200':
+          description: Şantiye üyesi çıkarıldı
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /api/projects/{id}/comments:
     get:
       tags: [Projects]
@@ -2431,7 +2878,7 @@ paths:
   /api/projects/{id}/worklogs:
     get:
       tags: [Projects]
-      summary: Proje çalışma kayıtları (üye kendi kayıtları, yönetici herkes)
+      summary: Proje çalışma kayıtları (üye kendi kayıtları; proje yöneticisi, Yönetim veya Bilgi Teknolojileri herkes)
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -2852,7 +3299,7 @@ paths:
     delete:
       tags: [Projects, Subcontractors]
       summary: Taşeronu projeden çıkar
-      description: Yalnızca bağı koparır; rehber kaydı silinmez. Sadece proje yöneticisi.
+      description: Yalnızca bağı koparır; rehber kaydı silinmez. Proje yöneticisi, Yönetim veya Bilgi Teknolojileri.
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -3562,6 +4009,7 @@ paths:
     post:
       tags: [Subcontractors]
       summary: Taşeron oluştur
+      description: Proje yöneticisi, Yönetim veya Bilgi Teknolojileri.
       x-status: implemented
       requestBody:
         required: true
@@ -3615,6 +4063,7 @@ paths:
     patch:
       tags: [Subcontractors]
       summary: Taşeron güncelle
+      description: Proje yöneticisi, Yönetim veya Bilgi Teknolojileri.
       x-status: implemented
       parameters:
         - $ref: '#/components/parameters/idPath'
@@ -3833,6 +4282,51 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
 
+  /api/system/request-logs:
+    get:
+      tags: [Audit]
+      summary: API istek logları (yalnızca Bilgi Teknolojileri)
+      x-status: implemented
+      description: >
+        Tüm API isteklerinin veritabanı kaydı. Yalnızca Bilgi Teknolojileri grubu
+        (8007 / bilgi-teknolojileri) görür; Yönetim görmez. Parola/token alanları logda maskelenir.
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 200 }
+        - name: user_id
+          in: query
+          schema: { type: integer }
+        - name: method
+          in: query
+          schema: { type: string, enum: [GET, POST, PUT, PATCH, DELETE] }
+        - name: path
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: date_from
+          in: query
+          schema: { type: string, format: date }
+        - name: date_to
+          in: query
+          schema: { type: string, format: date }
+        - name: group_by
+          in: query
+          schema:
+            type: string
+            enum: [none, user, date, path, method]
+            default: none
+      responses:
+        '200':
+          description: İstek logları ve isteğe bağlı grup özeti
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /api/system/webhooks:
     post:
       tags: [Webhooks]
@@ -3964,7 +4458,7 @@ paths:
         kullanıcı 8001 Yönetim grubunda ya da slug/adı yönetim olan bir
         gruptaysa doğrudur ve yazışma düzenleme yetkisini bildirir. `records`,
         kullanıcı 8001 Yönetim grubunda ya da 8007 Bilgi Teknolojileri grubundaysa
-        doğrudur. Taşeron ve envanter düzeltme/silme bu gruplar yokken 403 döner.
+        doğrudur. Envanter düzeltme ve silme bu gruplar yokken 403 döner. `subcontractors`, kullanıcı Yönetim grubunda, Bilgi Teknolojileri grubunda ya da herhangi bir projede yöneticiyse doğrudur. Rehber yazma bu koşul yokken 403 döner. Projeye bağlama ise yalnızca o projenin yöneticisine, Yönetim veya Bilgi Teknolojileri grubuna açıktır.
         Envanter onboarding adımı bu kısıtın dışındadır.
       x-status: implemented
       responses:
@@ -3974,7 +4468,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [success, vehicles, correspondence, records]
+                required: [success, vehicles, correspondence, records, subcontractors]
                 properties:
                   success:
                     type: boolean
@@ -3983,6 +4477,8 @@ paths:
                   correspondence:
                     type: boolean
                   records:
+                    type: boolean
+                  subcontractors:
                     type: boolean
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -4415,6 +4911,97 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/settings/memberships:
+    get:
+      tags: [Settings]
+      summary: Oturumdaki grup ve birim üyelikleri
+      x-status: implemented
+      responses:
+        '200':
+          description: Üyelikler
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, groups, units]
+                properties:
+                  success:
+                    type: boolean
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        name: { type: string }
+                  units:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        name: { type: string }
+                        role: { type: string, nullable: true }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/settings/runtime:
+    get:
+      tags: [Settings]
+      summary: Yayındaki eklenti ve tema sürümleri
+      x-status: implemented
+      responses:
+        '200':
+          description: Runtime bilgisi
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, plugins, theme]
+                properties:
+                  success:
+                    type: boolean
+                  plugins:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: { type: string }
+                        version: { type: string, nullable: true }
+                        commit: { type: string, nullable: true }
+                  theme:
+                    type: object
+                    properties:
+                      code: { type: string }
+                      version: { type: string, nullable: true }
+                      commit: { type: string, nullable: true }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/settings/releases:
+    get:
+      tags: [Settings]
+      summary: Yayın günlüğü
+      description: Çok dilli başlık/gövde ve varsa öneren kişi.
+      x-status: implemented
+      responses:
+        '200':
+          description: Yayınlar
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, releases]
+                properties:
+                  success:
+                    type: boolean
+                  releases:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReleaseNote'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -4455,6 +5042,18 @@ components:
         type: integer
     taskIdPath:
       name: task_id
+      in: path
+      required: true
+      schema:
+        type: integer
+    siteIdPath:
+      name: site_id
+      in: path
+      required: true
+      schema:
+        type: integer
+    siteMemberIdPath:
+      name: member_id
       in: path
       required: true
       schema:
@@ -4931,6 +5530,53 @@ components:
         user:
           $ref: '#/components/schemas/User'
 
+    ProjectSiteMember:
+      type: object
+      properties:
+        id: { type: integer }
+        project_site_id: { type: integer, nullable: true }
+        user_id: { type: integer, nullable: true }
+        role:
+          type: string
+          nullable: true
+          enum: [manager, member]
+        user:
+          $ref: '#/components/schemas/User'
+        created_at: { type: string, nullable: true }
+
+    ProjectSite:
+      type: object
+      properties:
+        id: { type: integer }
+        project_id: { type: integer, nullable: true }
+        name: { type: string, nullable: true }
+        slug: { type: string, nullable: true }
+        address: { type: string, nullable: true }
+        location: { type: string, nullable: true }
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProjectSiteMember'
+        created_at: { type: string, nullable: true }
+        updated_at: { type: string, nullable: true }
+
+    ProjectSiteWriteRequest:
+      type: object
+      properties:
+        name: { type: string }
+        slug: { type: string, nullable: true }
+        address: { type: string, nullable: true }
+        location: { type: string, nullable: true }
+
+    ProjectSiteMemberWriteRequest:
+      type: object
+      required: [user_id]
+      properties:
+        user_id: { type: integer }
+        role:
+          type: string
+          enum: [manager, member]
+
     ProjectTasklist:
       type: object
       properties:
@@ -4970,6 +5616,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ProjectMember'
+        sites:
+          type: array
+          description: GET /api/projects/{id} gömer. Şantiye tablosu yoksa alan gelmez.
+          items:
+            $ref: '#/components/schemas/ProjectSite'
         tasklists:
           type: array
           items:
@@ -5002,6 +5653,25 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ProjectWorklog'
+        physical_progress:
+          type: number
+          description: İş programı ağırlıklarından tamamlanan oran (0–1)
+        physical_progress_in_progress:
+          type: number
+          description: Devam eden kalemlerin ağırlık oranı (0–1)
+        physical_progress_total_weight:
+          type: number
+        physical_progress_completed_weight:
+          type: number
+        physical_progress_in_progress_weight:
+          type: number
+        financial_progress:
+          type: number
+          nullable: true
+          description: Proje kaydındaki mali ilerleme. can_view_progress false ise null.
+        can_view_progress:
+          type: boolean
+          description: false ise fiziksel ve mali ilerleme alanları null döner.
         created_at:
           type: string
           nullable: true
@@ -5055,12 +5725,14 @@ components:
         date: { type: string, nullable: true, description: Alias/consumer mapping }
         document_at: { type: string, nullable: true }
         commtype: { type: string, nullable: true }
-        status:
-          oneOf:
-            - type: string
-            - type: object
-              additionalProperties: true
-          nullable: true
+        tags:
+          type: array
+          description: Yapılandırılmış etiketler (`status` sütunundaki anahtarlardan üretilir)
+          items:
+            $ref: '#/components/schemas/CommunicationTag'
+        can_tag:
+          type: boolean
+          description: İzleyici bu yazışmaya etiket yazabilir mi
         summary: { type: string, nullable: true }
         raw: { type: string, nullable: true }
         letter_file:
@@ -5088,11 +5760,26 @@ components:
           type: string
           nullable: true
 
+    CommunicationTag:
+      type: object
+      properties:
+        key: { type: string }
+        label: { type: string }
+        color: { type: string, nullable: true }
+
+    CommunicationTagOption:
+      type: object
+      properties:
+        key: { type: string }
+        label: { type: string }
+        color: { type: string, nullable: true }
+
     CommunicationWriteRequest:
       type: object
-      required: [project_id]
       properties:
-        project_id: { type: integer }
+        project_id:
+          type: integer
+          description: Oluşturma için gerekir; mevcut kaydı güncellerken zorunlu değildir
         title: { type: string, nullable: true }
         subject: { type: string, nullable: true }
         institution: { type: string, nullable: true }
@@ -5105,13 +5792,39 @@ components:
         document_at: { type: string, nullable: true }
         summary: { type: string, nullable: true }
         is_private: { type: boolean, nullable: true }
-        status:
-          oneOf:
-            - type: string
-            - type: object
-              additionalProperties: true
-          nullable: true
+        tags:
+          type: array
+          description: Etiket anahtarları listesi (`tag_keys` ile aynı)
+          items:
+            type: string
+        tag_keys:
+          type: array
+          items:
+            type: string
         raw: { type: string, nullable: true }
+
+    ReleaseNote:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        released_on: { type: string, nullable: true }
+        title:
+          type: object
+          additionalProperties:
+            type: string
+            nullable: true
+        body:
+          type: object
+          additionalProperties:
+            type: string
+            nullable: true
+        suggested_by:
+          type: object
+          nullable: true
+          properties:
+            id: { type: integer, nullable: true }
+            name: { type: string, nullable: true }
 
     CommunicationMultipartRequest:
       allOf:
@@ -5600,6 +6313,34 @@ components:
         task: { type: string, nullable: true }
         status: { type: string, nullable: true }
         due_date: { type: string, nullable: true }
+        start_date: { type: string, nullable: true }
+        start_actual_on: { type: string, nullable: true }
+        item_no: { type: string, nullable: true }
+        weight_percent: { type: number, nullable: true }
+        amount: { type: number, nullable: true }
+        delivery_days: { type: integer, nullable: true }
+        submitted_on: { type: string, nullable: true }
+        submitted_actual_on: { type: string, nullable: true }
+        approval_days: { type: integer, nullable: true }
+        approved_on: { type: string, nullable: true }
+        approved_actual_on: { type: string, nullable: true }
+        elapsed_days: { type: integer, nullable: true }
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              kind: { type: string }
+              body: { type: string, nullable: true }
+              happened_on: { type: string, nullable: true }
+              approval_days: { type: integer, nullable: true }
+              approved_on: { type: string, nullable: true }
+              submitted_on: { type: string, nullable: true }
+              previous_approval_days: { type: integer, nullable: true }
+              previous_approved_on: { type: string, nullable: true }
+        row_kind: { type: string, nullable: true }
+        program_sort: { type: integer, nullable: true }
 
     WorkPlanWriteRequest:
       type: object
@@ -5613,7 +6354,37 @@ components:
         status: { type: string, nullable: true }
         due_date: { type: string, nullable: true }
         deadline_at: { type: string, nullable: true }
+        start_at: { type: string, nullable: true }
+        item_no: { type: string, nullable: true }
+        weight_percent: { type: number, nullable: true }
+        amount: { type: number, nullable: true }
+        delivery_days: { type: integer, nullable: true }
+        submitted_on: { type: string, nullable: true }
+        approval_days: { type: integer, nullable: true }
+        approved_on: { type: string, nullable: true }
+        elapsed_days: { type: integer, nullable: true }
+        row_kind: { type: string, nullable: true }
+        program_sort: { type: integer, nullable: true }
         user_id: { type: integer, nullable: true }
+
+    WorkPlanEntryWriteRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [note, return, resubmit]
+        body:
+          type: string
+          nullable: true
+          description: "note türü için zorunlu"
+        happened_on:
+          type: string
+          nullable: true
+          description: Yoksa bugünün tarihi
+        approval_days: { type: integer, nullable: true }
+        approved_on: { type: string, nullable: true }
+        submitted_on: { type: string, nullable: true }
 
     WorkPlanMutationResponse:
       type: object
@@ -5906,6 +6677,7 @@ components:
         title: { type: string, nullable: true }
         body: { type: string, nullable: true }
         link: { type: string, nullable: true }
+        level: { type: string, nullable: true, description: "action bekleyen iş, info haber" }
         read: { type: boolean }
         read_at: { type: string, nullable: true }
         created_at: { type: string, nullable: true }

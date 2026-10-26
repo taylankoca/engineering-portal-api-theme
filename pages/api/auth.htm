@@ -63,6 +63,8 @@ function onStart()
             'vehicles' => $this['api']->alterApiUserHasManagementPermission($user),
             'correspondence' => $this['api']->alterApiUserSeesAllProjects($user),
             'records' => $this['api']->alterApiUserCanMaintainRecords($user),
+            'subcontractors' => $this['api']->alterApiUserCanManageSubcontractors($user),
+            'request_logs' => $this['api']->alterApiUserCanViewRequestLogs($user),
         ]);
     }
 

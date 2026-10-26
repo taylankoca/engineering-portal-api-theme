@@ -6,6 +6,9 @@ is_hidden = 0
 <?php
 use Livstag\EventManager\Models\Layer;
 use Livstag\EventManager\Models\Event;
+use Livstag\ProjectManager\Models\WorkItem;
+use Livstag\ProjectManager\Models\WorkItemEntry;
+use Livstag\UserManager\Models\User;
 use Carbon\Carbon;
 
 /**
@@ -70,41 +73,309 @@ function colorForLayer($layer)
     return $this['api']->alterApiCalendarLayerColor($layer);
 }
 
+function isSpecialLayer($layer)
+{
+    if (!$layer) {
+        return false;
+    }
+
+    $haystack = mb_strtolower(trim((string) ($layer->slug ?? '') . ' ' . ($layer->title ?? '')));
+
+    return strpos($haystack, 'ozel-gun') !== false
+        || strpos($haystack, 'ozelgun') !== false
+        || strpos($haystack, 'özel') !== false
+        || strpos($haystack, 'special') !== false;
+}
+
+function ensureWorkProgrammeDeliveryLayer()
+{
+    $layer = Layer::where('slug', 'is-programi-teslim')->first();
+    if ($layer) {
+        return $layer;
+    }
+
+    $layer = new Layer();
+    $layer->title = 'İş Programı Teslim';
+    $layer->slug = 'is-programi-teslim';
+    $layer->description = 'İş programı etaplarının planlanan teslim (sunuluş) tarihleri';
+    $layer->save();
+
+    return $layer;
+}
+
+function findSpecialDaysLayer()
+{
+    $layer = $this['api']->alterApiFindCalendarLayer('ozel-gun');
+    if ($layer) {
+        return $layer;
+    }
+
+    return Layer::orderBy('id')->get()->first(function ($row) {
+        return $this->isSpecialLayer($row);
+    });
+}
+
 function listLayers()
 {
-    return Layer::orderBy('id')->get()->map(function ($layer) {
+    $this->ensureWorkProgrammeDeliveryLayer();
+
+    $layers = Layer::orderBy('id')->get();
+    $regular = $layers->filter(function ($layer) {
+        return !$this->isSpecialLayer($layer);
+    })->values();
+    $special = $layers->filter(function ($layer) {
+        return $this->isSpecialLayer($layer);
+    })->values();
+
+    return $regular->concat($special)->map(function ($layer) {
         return $this['api']->alterApiFormatCalendarLayer($layer, $this->colorForLayer($layer));
     })->values();
 }
 
+function calendarRangeBounds()
+{
+    $tz = 'Europe/Istanbul';
+    $fromRaw = Request::get('from');
+    $toRaw = Request::get('to');
+
+    try {
+        $from = $fromRaw
+            ? Carbon::parse($fromRaw, $tz)->startOfDay()
+            : Carbon::now($tz)->startOfYear();
+    } catch (\Exception $e) {
+        $from = Carbon::now($tz)->startOfYear();
+    }
+
+    try {
+        $to = $toRaw
+            ? Carbon::parse($toRaw, $tz)->endOfDay()
+            : Carbon::now($tz)->endOfYear();
+    } catch (\Exception $e) {
+        $to = Carbon::now($tz)->endOfYear();
+    }
+
+    if ($to->lt($from)) {
+        $swap = $from;
+        $from = $to->copy()->startOfDay();
+        $to = $swap->copy()->endOfDay();
+    }
+
+    return ['from' => $from, 'to' => $to];
+}
+
+function syntheticAllDayEvent($id, $layer, $title, Carbon $day, $description = null, $link = null)
+{
+    $color = $this->colorForLayer($layer);
+    $start = $day->copy()->startOfDay()->toDateTimeString();
+    $end = $day->copy()->endOfDay()->toDateTimeString();
+
+    return [
+        'id' => (int) $id,
+        'layer_id' => $layer ? (int) $layer->id : null,
+        'title' => $title,
+        'start' => $start,
+        'end' => $end,
+        'start_at' => $start,
+        'end_at' => $end,
+        'all_day' => true,
+        'description' => $description,
+        'link' => $link,
+        'color' => $color,
+        'layer' => $this['api']->alterApiFormatCalendarLayer($layer, $color),
+        'synthetic' => true,
+    ];
+}
+
+function userBirthdayRaw($person)
+{
+    $raw = $person->birthday ?? null;
+    if (!$raw && is_array($person->data)) {
+        foreach ($person->data as $row) {
+            if (is_array($row) && ($row['key'] ?? '') === 'birthday') {
+                $raw = $row['value'] ?? null;
+                break;
+            }
+        }
+    }
+
+    return $raw;
+}
+
+function birthdayEventsForUser($user, $layer, Carbon $from, Carbon $to)
+{
+    if (!$layer) {
+        return [];
+    }
+
+    $userIds = $this['api']->alterApiSharedProjectUserIds($user);
+    if (empty($userIds)) {
+        return [];
+    }
+
+    $people = User::whereIn('id', $userIds)->get();
+    $events = [];
+
+    foreach ($people as $person) {
+        $raw = $this->userBirthdayRaw($person);
+        if (!$raw) {
+            continue;
+        }
+
+        try {
+            $born = Carbon::parse($raw);
+        } catch (\Exception $e) {
+            continue;
+        }
+
+        $name = trim(trim((string) ($person->first_name ?? '')) . ' ' . trim((string) ($person->last_name ?? '')));
+        if ($name === '') {
+            $name = 'Kişi #' . (int) $person->id;
+        }
+
+        for ($year = (int) $from->year; $year <= (int) $to->year; $year++) {
+            try {
+                $day = Carbon::create($year, (int) $born->month, (int) $born->day, 0, 0, 0, $from->timezone);
+            } catch (\Exception $e) {
+                continue;
+            }
+
+            if ($day->lt($from->copy()->startOfDay()) || $day->gt($to->copy()->endOfDay())) {
+                continue;
+            }
+
+            $events[] = $this->syntheticAllDayEvent(
+                -1000000 - ((int) $person->id * 100 + ($year % 100)),
+                $layer,
+                $name . ' doğum günü',
+                $day,
+                'Özel gün · doğum günü',
+                '/people/' . (int) $person->id
+            );
+        }
+    }
+
+    return $events;
+}
+
+function workProgrammeDeliveryEventsForUser($user, $layer, Carbon $from, Carbon $to)
+{
+    if (!$layer || !class_exists(WorkItem::class)) {
+        return [];
+    }
+
+    if (!\Illuminate\Support\Facades\Schema::hasTable('livstag_projectmanager_work_items')) {
+        return [];
+    }
+
+    $projectIds = $this['api']->alterApiUserProjectIds($user);
+    if (empty($projectIds)) {
+        return [];
+    }
+
+    $fromDay = $from->toDateString();
+    $toDay = $to->toDateString();
+    $events = [];
+
+    $items = WorkItem::with('project')
+        ->whereIn('project_id', $projectIds)
+        ->whereNotNull('submitted_on')
+        ->whereDate('submitted_on', '>=', $fromDay)
+        ->whereDate('submitted_on', '<=', $toDay)
+        ->orderBy('submitted_on')
+        ->get();
+
+    foreach ($items as $item) {
+        try {
+            $day = Carbon::parse($item->submitted_on, $from->timezone)->startOfDay();
+        } catch (\Exception $e) {
+            continue;
+        }
+
+        $projectLabel = $this['api']->alterApiProjectLabel((int) $item->project_id);
+        $stage = trim((string) ($item->name ?? ''));
+        if ($stage === '') {
+            $stage = trim((string) ($item->item_no ?? ''));
+        }
+        if ($stage === '') {
+            $stage = 'Etap';
+        }
+
+        $events[] = $this->syntheticAllDayEvent(
+            -2000000 - (int) $item->id,
+            $layer,
+            $projectLabel . ' — ' . $stage . ' teslim',
+            $day,
+            'İş programı etap teslim (sunuluş) tarihi',
+            '/projects/' . (int) $item->project_id
+        );
+    }
+
+    if (
+        class_exists(WorkItemEntry::class)
+        && \Illuminate\Support\Facades\Schema::hasTable('livstag_projectmanager_work_item_entries')
+    ) {
+        $entries = WorkItemEntry::with('workItem.project')
+            ->whereNotNull('submitted_on')
+            ->whereDate('submitted_on', '>=', $fromDay)
+            ->whereDate('submitted_on', '<=', $toDay)
+            ->whereHas('workItem', function ($query) use ($projectIds) {
+                $query->whereIn('project_id', $projectIds);
+            })
+            ->orderBy('submitted_on')
+            ->get();
+
+        foreach ($entries as $entry) {
+            $item = $entry->workItem;
+            if (!$item) {
+                continue;
+            }
+
+            try {
+                $day = Carbon::parse($entry->submitted_on, $from->timezone)->startOfDay();
+            } catch (\Exception $e) {
+                continue;
+            }
+
+            $projectLabel = $this['api']->alterApiProjectLabel((int) $item->project_id);
+            $stage = trim((string) ($item->name ?? ''));
+            if ($stage === '') {
+                $stage = 'Etap';
+            }
+
+            $events[] = $this->syntheticAllDayEvent(
+                -3000000 - (int) $entry->id,
+                $layer,
+                $projectLabel . ' — ' . $stage . ' yeniden teslim',
+                $day,
+                'İş programı yeniden sunuluş / teslim tarihi',
+                '/projects/' . (int) $item->project_id
+            );
+        }
+    }
+
+    return $events;
+}
+
 function listEvents($user)
 {
+    $bounds = $this->calendarRangeBounds();
+    $from = $bounds['from'];
+    $to = $bounds['to'];
+
     $query = Event::with('layer')->orderBy('start_at');
 
     $layerId = Request::get('layer_id');
+    $filterLayerId = null;
     if ($layerId && ctype_digit((string) $layerId)) {
-        $query->where('layer_id', (int) $layerId);
+        $filterLayerId = (int) $layerId;
+        $query->where('layer_id', $filterLayerId);
     }
 
-    $from = Request::get('from');
-    $to = Request::get('to');
-    if ($from) {
-        try {
-            $query->where(function ($inner) use ($from) {
-                $inner->whereNull('end_at')
-                    ->orWhere('end_at', '>=', Carbon::parse($from)->startOfDay());
-            });
-        } catch (\Exception $e) {
-            // ignore bad dates
-        }
-    }
-    if ($to) {
-        try {
-            $query->where('start_at', '<=', Carbon::parse($to)->endOfDay());
-        } catch (\Exception $e) {
-            // ignore
-        }
-    }
+    $query->where(function ($inner) use ($from) {
+        $inner->whereNull('end_at')
+            ->orWhere('end_at', '>=', $from->copy()->startOfDay());
+    });
+    $query->where('start_at', '<=', $to->copy()->endOfDay());
 
     $events = $query->get();
     if (!$this['api']->alterApiUserInManagementGroup($user)) {
@@ -113,13 +384,34 @@ function listEvents($user)
         })->values();
     }
 
-    return $events->map(function ($event) {
+    $formatted = $events->map(function ($event) {
         $color = $event->layer
             ? $this->colorForLayer($event->layer)
             : $this['api']->alterApiCalendarLayerColor(null);
 
         return $this['api']->alterApiFormatCalendarEvent($event, $color);
-    })->values();
+    })->values()->all();
+
+    $specialLayer = $this->findSpecialDaysLayer();
+    $deliveryLayer = $this->ensureWorkProgrammeDeliveryLayer();
+
+    $synthetic = [];
+    if ($filterLayerId === null || ($specialLayer && $filterLayerId === (int) $specialLayer->id)) {
+        $synthetic = array_merge($synthetic, $this->birthdayEventsForUser($user, $specialLayer, $from, $to));
+    }
+    if ($filterLayerId === null || ($deliveryLayer && $filterLayerId === (int) $deliveryLayer->id)) {
+        $synthetic = array_merge(
+            $synthetic,
+            $this->workProgrammeDeliveryEventsForUser($user, $deliveryLayer, $from, $to)
+        );
+    }
+
+    $merged = array_merge($formatted, $synthetic);
+    usort($merged, function ($a, $b) {
+        return strcmp((string) ($a['start'] ?? ''), (string) ($b['start'] ?? ''));
+    });
+
+    return array_values($merged);
 }
 
 function calendarEventVisibleToUser($event, $user)

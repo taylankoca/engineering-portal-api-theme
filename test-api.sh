@@ -13,8 +13,8 @@ NC='\033[0m' # No Color
 API_URL="https://engineering-portal-api.livstag.com"
 
 # Login bilgileri
-EMAIL="ornek@sirket.com"
-PASSWORD="change-me"
+EMAIL="demo@ornek.com"
+PASSWORD="demo2026"
 
 echo -e "${YELLOW}========================================${NC}"
 echo -e "${YELLOW}  Engineering Portal API Test${NC}"

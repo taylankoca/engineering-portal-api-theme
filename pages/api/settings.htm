@@ -6,6 +6,7 @@ is_hidden = 0
 <?php
 use Livstag\UserManager\Models\Notification;
 use Livstag\UserManager\Models\Feedback;
+use Livstag\UserManager\Models\Release;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 
@@ -58,6 +59,15 @@ function onStart()
 
         case 'feedback':
             return $this->handleFeedback($user, $method);
+
+        case 'memberships':
+            return $this->handleMemberships($user, $method);
+
+        case 'runtime':
+            return $this->handleRuntime($method);
+
+        case 'releases':
+            return $this->handleReleases($method);
     }
 
     return $this['api']->alterApiError('Bilinmeyen bölüm: ' . $section, 404);
@@ -216,13 +226,14 @@ function handleNotifications($user, $method, $id, $action)
             $query->whereNull('read_at');
         }
 
-        $items = $query->limit(100)->get()->map(function ($note) {
+        $items = $query->limit(300)->get()->map(function ($note) {
             return $this->formatNotification($note);
         });
 
         return $this['api']->alterApiJson([
             'success' => true,
             'notifications' => $items,
+            'unread_count' => Notification::where('user_id', $user->id)->whereNull('read_at')->count(),
         ]);
     }
 
@@ -276,6 +287,233 @@ function handleNotifications($user, $method, $id, $action)
     ]);
 }
 
+function handleMemberships($user, $method)
+{
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'groups' => $this->membershipGroups($user),
+        'units' => $this->membershipUnits($user),
+    ]);
+}
+
+function membershipGroups($user)
+{
+    $user->load('groups');
+
+    return $user->groups
+        ->sortBy(function ($group) {
+            return mb_strtolower((string) $group->name);
+        })
+        ->map(function ($group) {
+            return [
+                'id' => (int) $group->id,
+                'name' => (string) $group->name,
+            ];
+        })
+        ->values();
+}
+
+function membershipUnits($user)
+{
+    $user->load('units');
+
+    return $user->units
+        ->sortBy(function ($unit) {
+            return mb_strtolower((string) $unit->name);
+        })
+        ->map(function ($unit) {
+            return [
+                'id' => (int) $unit->id,
+                'name' => (string) $unit->name,
+                'role' => $unit->pivot->role ?? null,
+            ];
+        })
+        ->values();
+}
+
+function handleReleases($method)
+{
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    if (!class_exists(Release::class) || !Schema::hasTable('livstag_usermanager_releases')) {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'releases' => [],
+        ]);
+    }
+
+    $defaultLocale = 'tr';
+    if (class_exists('RainLab\Translate\Classes\Translator')) {
+        try {
+            $locale = \RainLab\Translate\Classes\Translator::instance()->getDefaultLocale();
+            if (is_string($locale) && $locale !== '') {
+                $defaultLocale = $locale;
+            }
+        } catch (\Exception $exception) {
+        }
+    }
+
+    $rows = [];
+    foreach (Release::with('suggester')->orderBy('id', 'desc')->get() as $item) {
+        if (method_exists($item, 'noFallbackLocale')) {
+            $item->noFallbackLocale();
+        }
+
+        $name = null;
+        $suggesterId = null;
+        if ($item->suggester) {
+            $name = trim($item->suggester->first_name . ' ' . $item->suggester->last_name);
+            $suggesterId = (int) $item->suggester->id;
+            if ($name === '') {
+                $name = null;
+            }
+        }
+
+        $releasedOn = $item->released_on;
+        if ($releasedOn instanceof \DateTimeInterface) {
+            $releasedOn = $releasedOn->format('Y-m-d');
+        } else {
+            $releasedOn = $releasedOn ? substr((string) $releasedOn, 0, 10) : null;
+        }
+
+        $rows[] = [
+            'id' => (int) $item->id,
+            'code' => (string) $item->code,
+            'released_on' => $releasedOn,
+            'title' => [
+                'tr' => $this->releaseText($item, 'title', 'tr', $defaultLocale),
+                'en' => $this->releaseText($item, 'title', 'en', $defaultLocale),
+                'ru' => $this->releaseText($item, 'title', 'ru', $defaultLocale),
+                'ur' => $this->releaseText($item, 'title', 'ur', $defaultLocale),
+            ],
+            'body' => [
+                'tr' => $this->releaseText($item, 'body', 'tr', $defaultLocale),
+                'en' => $this->releaseText($item, 'body', 'en', $defaultLocale),
+                'ru' => $this->releaseText($item, 'body', 'ru', $defaultLocale),
+                'ur' => $this->releaseText($item, 'body', 'ur', $defaultLocale),
+            ],
+            'suggested_by' => $name ? ['id' => $suggesterId, 'name' => $name] : null,
+        ];
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'releases' => $rows,
+    ]);
+}
+
+function releaseText($model, $attribute, $locale, $defaultLocale)
+{
+    if ($locale === $defaultLocale) {
+        $attributes = $model->getAttributes();
+        return isset($attributes[$attribute]) ? (string) $attributes[$attribute] : '';
+    }
+
+    if (!method_exists($model, 'getAttributeTranslated') || !method_exists($model, 'noFallbackLocale')) {
+        return null;
+    }
+
+    $value = $model->getAttributeTranslated($attribute, $locale);
+    if (!is_string($value) || trim($value) === '') {
+        return null;
+    }
+
+    return $value;
+}
+
+function handleRuntime($method)
+{
+    if ($method !== 'GET') {
+        return $this['api']->alterApiError('Method not allowed', 405);
+    }
+
+    $plugins = [
+        ['code' => 'Livstag.UserManager', 'dir' => base_path('plugins/livstag/usermanager')],
+        ['code' => 'Livstag.ProjectManager', 'dir' => base_path('plugins/livstag/projectmanager')],
+        ['code' => 'Livstag.FormManager', 'dir' => base_path('plugins/livstag/formmanager')],
+        ['code' => 'Livstag.EventManager', 'dir' => base_path('plugins/livstag/eventmanager')],
+    ];
+
+    $rows = [];
+    foreach ($plugins as $plugin) {
+        $rows[] = [
+            'code' => $plugin['code'],
+            'version' => $this->installedPluginVersion($plugin['code'], $plugin['dir'] . '/updates/version.yaml'),
+            'commit' => $this->gitHead($plugin['dir']),
+        ];
+    }
+
+    $themeDir = base_path('themes/engineering-portal-api-theme');
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'plugins' => $rows,
+        'theme' => [
+            'code' => 'engineering-portal-api-theme',
+            'version' => $this->highestVersionInFile($themeDir . '/version.yaml'),
+            'commit' => $this->gitHead($themeDir),
+        ],
+    ]);
+}
+
+function installedPluginVersion($code, $versionFile)
+{
+    try {
+        if (class_exists('\System\Models\PluginVersion')) {
+            $row = \System\Models\PluginVersion::where('code', $code)->first();
+            if ($row && !empty($row->version)) {
+                return (string) $row->version;
+            }
+        }
+    } catch (\Exception $exception) {
+    }
+
+    return $this->highestVersionInFile($versionFile);
+}
+
+function highestVersionInFile($path)
+{
+    if (!is_file($path)) {
+        return null;
+    }
+
+    $text = file_get_contents($path);
+    if (!is_string($text) || !preg_match_all('/^(\d+\.\d+\.\d+)\s*:/m', $text, $matches)) {
+        return null;
+    }
+
+    $versions = $matches[1];
+    usort($versions, 'version_compare');
+
+    return (string) end($versions);
+}
+
+function gitHead($directory)
+{
+    $directory = rtrim((string) $directory, '/');
+    if ($directory === '' || !is_dir($directory)) {
+        return null;
+    }
+    if (!is_dir($directory . '/.git') && !is_file($directory . '/.git')) {
+        return null;
+    }
+
+    $command = 'git -C ' . escapeshellarg($directory) . ' rev-parse --short=12 HEAD 2>/dev/null';
+    $output = @shell_exec($command);
+    $commit = strtolower(trim((string) $output));
+    if (!preg_match('/^[0-9a-f]{7,40}$/', $commit)) {
+        return null;
+    }
+
+    return substr($commit, 0, 12);
+}
+
 function handleFeedback($user, $method)
 {
     if ($method !== 'POST') {
@@ -307,6 +545,19 @@ function handleFeedback($user, $method)
     ], 201);
 }
 
+function notificationLevel($note)
+{
+    try {
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('livstag_usermanager_notifications', 'level')) {
+            return 'info';
+        }
+    } catch (\Exception $e) {
+        return 'info';
+    }
+
+    return (string) ($note->level ?? '') === 'action' ? 'action' : 'info';
+}
+
 function formatNotification($note)
 {
     return [
@@ -315,6 +566,7 @@ function formatNotification($note)
         'title' => $note->title,
         'body' => $note->body,
         'link' => $note->link,
+        'level' => $this->notificationLevel($note),
         'read' => (bool) $note->read_at,
         'read_at' => optional($note->read_at)->toAtomString(),
         'created_at' => optional($note->created_at)->toAtomString(),

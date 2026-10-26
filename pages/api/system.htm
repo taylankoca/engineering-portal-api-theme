@@ -26,6 +26,7 @@ function onStart()
         'health' => 'GET, OPTIONS',
         'search' => 'GET, OPTIONS',
         'audit' => 'GET, OPTIONS',
+        'request-logs' => 'GET, OPTIONS',
         'webhooks' => 'POST, OPTIONS',
     ];
 
@@ -63,7 +64,155 @@ function onStart()
         return $this->handleSearch($user);
     }
 
+    if ($section === 'request-logs') {
+        return $this->handleRequestLogs($user);
+    }
+
     return $this->handleAudit($user);
+}
+
+function handleRequestLogs($user)
+{
+    if (!$this['api']->alterApiUserCanViewRequestLogs($user)) {
+        return $this['api']->alterApiError('Bu kayıtları görüntüleme yetkiniz yok', 403);
+    }
+
+    if (!class_exists('\Livstag\UserManager\Models\ApiRequestLog')
+        || !\Schema::hasTable('livstag_usermanager_api_request_logs')
+    ) {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'logs' => [],
+            'groups' => [],
+            'meta' => ['total' => 0, 'page' => 1, 'limit' => 50],
+        ]);
+    }
+
+    $page = max(1, (int) Request::get('page', 1));
+    $limit = min(200, max(1, (int) Request::get('limit', 50)));
+    $userId = (int) Request::get('user_id', 0);
+    $method = strtoupper(trim((string) Request::get('method', '')));
+    $path = trim((string) Request::get('path', ''));
+    $q = trim((string) Request::get('q', ''));
+    $dateFrom = trim((string) Request::get('date_from', ''));
+    $dateTo = trim((string) Request::get('date_to', ''));
+    $groupBy = strtolower(trim((string) Request::get('group_by', 'none')));
+    if (!in_array($groupBy, ['none', 'user', 'date', 'path', 'method'], true)) {
+        $groupBy = 'none';
+    }
+
+    $query = \Livstag\UserManager\Models\ApiRequestLog::query();
+
+    if ($userId > 0) {
+        $query->where('user_id', $userId);
+    }
+    if ($method !== '') {
+        $query->where('method', $method);
+    }
+    if ($path !== '') {
+        $query->where('path', 'like', '%' . str_replace(['%', '_'], ['\\%', '\\_'], $path) . '%');
+    }
+    if ($q !== '') {
+        $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $q) . '%';
+        $query->where(function ($inner) use ($like) {
+            $inner->where('path', 'like', $like)
+                ->orWhere('user_name', 'like', $like)
+                ->orWhere('user_email', 'like', $like)
+                ->orWhere('ip', 'like', $like);
+        });
+    }
+    if ($dateFrom !== '') {
+        try {
+            $query->where('created_at', '>=', Carbon::parse($dateFrom)->startOfDay());
+        } catch (\Exception $e) {
+        }
+    }
+    if ($dateTo !== '') {
+        try {
+            $query->where('created_at', '<=', Carbon::parse($dateTo)->endOfDay());
+        } catch (\Exception $e) {
+        }
+    }
+
+    $groups = [];
+    if ($groupBy !== 'none') {
+        $groupQuery = clone $query;
+        if ($groupBy === 'user') {
+            $rows = $groupQuery
+                ->selectRaw('user_id as group_key, COALESCE(NULLIF(user_name, ""), NULLIF(user_email, ""), "Anonim") as label, COUNT(*) as total')
+                ->groupBy('user_id', 'user_name', 'user_email')
+                ->orderByDesc('total')
+                ->limit(100)
+                ->get();
+        } elseif ($groupBy === 'date') {
+            $rows = $groupQuery
+                ->selectRaw('DATE(created_at) as group_key, DATE(created_at) as label, COUNT(*) as total')
+                ->groupBy(\Db::raw('DATE(created_at)'))
+                ->orderByDesc('group_key')
+                ->limit(100)
+                ->get();
+        } elseif ($groupBy === 'path') {
+            $rows = $groupQuery
+                ->selectRaw('path as group_key, path as label, COUNT(*) as total')
+                ->groupBy('path')
+                ->orderByDesc('total')
+                ->limit(100)
+                ->get();
+        } else {
+            $rows = $groupQuery
+                ->selectRaw('method as group_key, method as label, COUNT(*) as total')
+                ->groupBy('method')
+                ->orderByDesc('total')
+                ->limit(20)
+                ->get();
+        }
+
+        foreach ($rows as $row) {
+            $groups[] = [
+                'key' => (string) ($row->group_key ?? ''),
+                'label' => (string) ($row->label ?? ''),
+                'count' => (int) ($row->total ?? 0),
+            ];
+        }
+    }
+
+    $total = (clone $query)->count();
+    $logs = $query
+        ->orderBy('created_at', 'desc')
+        ->orderBy('id', 'desc')
+        ->forPage($page, $limit)
+        ->get()
+        ->map(function ($row) {
+            return [
+                'id' => (int) $row->id,
+                'user_id' => $row->user_id ? (int) $row->user_id : null,
+                'user_email' => $row->user_email,
+                'user_name' => $row->user_name,
+                'method' => $row->method,
+                'path' => $row->path,
+                'query_string' => $row->query_string,
+                'status_code' => $row->status_code !== null ? (int) $row->status_code : null,
+                'duration_ms' => $row->duration_ms !== null ? (int) $row->duration_ms : null,
+                'ip' => $row->ip,
+                'user_agent' => $row->user_agent,
+                'request_body' => $row->request_body,
+                'created_at' => optional($row->created_at)->toAtomString(),
+            ];
+        })
+        ->values()
+        ->all();
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'logs' => $logs,
+        'groups' => $groups,
+        'meta' => [
+            'total' => (int) $total,
+            'page' => $page,
+            'limit' => $limit,
+            'group_by' => $groupBy,
+        ],
+    ]);
 }
 
 function handleHealth()
@@ -100,54 +249,277 @@ function handleSearch($user)
         return $this['api']->alterApiError('q parametresi gereklidir', 422);
     }
 
-    $types = array_filter(array_map('trim', explode(',', (string) Request::get('types', 'projects,users,communications,files'))));
-    $projectIds = $this['api']->alterApiUserProjectIds($user);
-    $results = [];
-
-    if (in_array('projects', $types, true) && !empty($projectIds)) {
-        $results['projects'] = Project::whereIn('id', $projectIds)
-            ->where('name', 'like', '%' . $q . '%')
-            ->limit(20)
-            ->get(['id', 'name', 'slug', 'status'])
-            ->all();
+    if (mb_strlen($q) < 2) {
+        return $this['api']->alterApiJson([
+            'success' => true,
+            'query' => $q,
+            'items' => [],
+            'results' => [
+                'projects' => [],
+                'users' => [],
+                'communications' => [],
+                'files' => [],
+                'tasks' => [],
+            ],
+        ]);
     }
 
-    if (in_array('users', $types, true)) {
+    $types = array_filter(array_map('trim', explode(',', (string) Request::get(
+        'types',
+        'projects,users,communications,files,tasks'
+    ))));
+    $projectIds = $this['api']->alterApiUserProjectIds($user);
+    $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q) . '%';
+    $perType = 8;
+    $items = [];
+    $results = [
+        'projects' => [],
+        'users' => [],
+        'communications' => [],
+        'files' => [],
+        'tasks' => [],
+    ];
+
+    if (in_array('projects', $types, true) && !empty($projectIds)) {
+        $projects = Project::whereIn('id', $projectIds)
+            ->where(function ($inner) use ($like) {
+                $inner->where('name', 'like', $like)
+                    ->orWhere('short_name', 'like', $like)
+                    ->orWhere('slug', 'like', $like)
+                    ->orWhere('alter_project_no', 'like', $like);
+            })
+            ->orderBy('name')
+            ->limit($perType)
+            ->get();
+
+        foreach ($projects as $project) {
+            $displayName = $this['api']->alterApiProjectDisplayName($project);
+            $row = [
+                'id' => (int) $project->id,
+                'name' => (string) $project->name,
+                'slug' => $project->slug,
+                'status' => $project->status,
+                'short_name' => $project->short_name,
+                'alter_project_no' => $project->alter_project_no,
+                'alter_no' => $project->alter_project_no,
+                'display_name' => $displayName,
+            ];
+            $results['projects'][] = $row;
+            $items[] = [
+                'type' => 'project',
+                'id' => (int) $project->id,
+                'title' => $displayName,
+                'subtitle' => trim((string) ($project->short_name ?: $project->status ?: '')),
+                'href' => '/projects/' . (int) $project->id,
+            ];
+        }
+    }
+
+    if (in_array('users', $types, true) || in_array('people', $types, true) || in_array('person', $types, true)) {
         $usersQuery = User::query();
         $this['api']->alterApiScopeActiveUsers($usersQuery);
-        $results['users'] = $usersQuery
-            ->where(function ($inner) use ($q) {
-                $inner->where('first_name', 'like', '%' . $q . '%')
-                    ->orWhere('last_name', 'like', '%' . $q . '%')
-                    ->orWhere('email', 'like', '%' . $q . '%');
+        $users = $usersQuery
+            ->where(function ($inner) use ($like, $q) {
+                $inner->where('first_name', 'like', $like)
+                    ->orWhere('last_name', 'like', $like)
+                    ->orWhereRaw("CONCAT(COALESCE(first_name, ''), ' ', COALESCE(last_name, '')) like ?", [$like])
+                    ->orWhereRaw("CONCAT(COALESCE(last_name, ''), ' ', COALESCE(first_name, '')) like ?", [$like])
+                    ->orWhere('email', 'like', $like)
+                    ->orWhere('title', 'like', $like)
+                    ->orWhere('location', 'like', $like)
+                    ->orWhere('phone', 'like', $like)
+                    ->orWhere('extension', 'like', $like);
+                $digits = preg_replace('/\D+/', '', $q);
+                if ($digits !== '' && strlen($digits) >= 2) {
+                    $digitLike = '%' . $digits . '%';
+                    $inner->orWhereRaw(
+                        "REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '-', ''), '(', ''), ')', '') like ?",
+                        [$digitLike]
+                    );
+                    $inner->orWhere('extension', 'like', $digitLike);
+                }
             })
-            ->limit(20)
-            ->get()
-            ->map(function ($u) {
-                return $this['api']->alterApiSanitizeUser($u);
-            })
-            ->all();
+            ->orderBy('first_name')
+            ->orderBy('last_name')
+            ->limit($perType)
+            ->get();
+
+        foreach ($users as $person) {
+            $safe = $this['api']->alterApiFormatUserBasic($person);
+            $results['users'][] = $safe;
+            $name = trim(($person->first_name ?? '') . ' ' . ($person->last_name ?? ''));
+            $subtitleParts = array_filter([
+                $person->title ?? null,
+                $person->location ?? null,
+                $person->extension ? ('Dahili ' . $person->extension) : null,
+                $person->phone ?? null,
+                $person->email ?? null,
+            ]);
+            $items[] = [
+                'type' => 'person',
+                'id' => (int) $person->id,
+                'title' => $name !== '' ? $name : (string) ($person->email ?: ('#' . $person->id)),
+                'subtitle' => implode(' · ', $subtitleParts),
+                'href' => '/people/' . (int) $person->id,
+            ];
+        }
     }
 
     if (in_array('communications', $types, true) && !empty($projectIds)) {
-        $results['communications'] = Communication::whereIn('project_id', $projectIds)
-            ->where('title', 'like', '%' . $q . '%')
-            ->limit(20)
-            ->get(['id', 'title', 'project_id', 'communicated_at'])
-            ->all();
+        $communications = Communication::with('project')
+            ->whereIn('project_id', $projectIds)
+            ->where(function ($inner) use ($like) {
+                $inner->where('title', 'like', $like)
+                    ->orWhere('institution', 'like', $like)
+                    ->orWhere('code', 'like', $like)
+                    ->orWhere('summary', 'like', $like);
+            })
+            ->orderByDesc('communicated_at')
+            ->limit($perType * 2)
+            ->get()
+            ->filter(function ($communication) use ($user) {
+                return $this['api']->alterApiCommunicationVisibleToUser($user, $communication);
+            })
+            ->take($perType)
+            ->values();
+
+        foreach ($communications as $communication) {
+            $formatted = $this['api']->alterApiFormatCommunication($communication, $user);
+            $formatted['subject'] = (string) ($communication->title ?: '');
+            $formatted['reference_no'] = $communication->code ?: ($formatted['reference_no'] ?? null);
+            $formatted['date'] = $communication->communicated_at
+                ? optional($communication->communicated_at)->toDateString()
+                : ($formatted['date'] ?? null);
+            $results['communications'][] = $formatted;
+
+            $subtitleParts = array_filter([
+                $communication->institution ?? null,
+                $communication->code ?? null,
+                $communication->project
+                    ? $this['api']->alterApiProjectDisplayName($communication->project)
+                    : null,
+            ]);
+            $items[] = [
+                'type' => 'communication',
+                'id' => (int) $communication->id,
+                'title' => (string) ($communication->title ?: ('Yazışma #' . $communication->id)),
+                'subtitle' => implode(' · ', $subtitleParts),
+                'href' => '/correspondence?open=' . (int) $communication->id,
+            ];
+        }
     }
 
-    if (in_array('files', $types, true) && !empty($projectIds)) {
-        $results['files'] = ProjectFile::whereIn('project_id', $projectIds)
-            ->where('title', 'like', '%' . $q . '%')
-            ->limit(20)
-            ->get(['id', 'title', 'project_id'])
-            ->all();
+    if (in_array('files', $types, true)) {
+        $filesQuery = ProjectFile::with('project')
+            ->where(function ($inner) use ($like) {
+                $inner->where('title', 'like', $like);
+            })
+            ->where(function ($inner) use ($projectIds) {
+                $inner->whereNull('project_id');
+                if (!empty($projectIds)) {
+                    $inner->orWhereIn('project_id', $projectIds);
+                }
+            })
+            ->orderByDesc('updated_at')
+            ->limit($perType * 2)
+            ->get()
+            ->filter(function ($fileModel) use ($user) {
+                return $this['api']->alterApiFileVisibleToUser($user, $fileModel);
+            })
+            ->take($perType)
+            ->values();
+
+        foreach ($filesQuery as $fileModel) {
+            $formatted = $this['api']->alterApiFormatPortalFile($fileModel);
+            $results['files'][] = $formatted;
+            $items[] = [
+                'type' => 'file',
+                'id' => (int) $fileModel->id,
+                'title' => (string) (($formatted['name'] ?? $fileModel->title) ?: ('Dosya #' . $fileModel->id)),
+                'subtitle' => trim((string) (
+                    $fileModel->project
+                        ? $this['api']->alterApiProjectDisplayName($fileModel->project)
+                        : 'Genel dosya'
+                )),
+                'href' => '/files?open=' . (int) $fileModel->id,
+            ];
+        }
     }
+
+    if (in_array('tasks', $types, true)) {
+        $tasklistIds = !empty($projectIds)
+            ? Tasklist::whereIn('project_id', $projectIds)->pluck('id')
+            : collect();
+
+        $tasks = Task::with(['user', 'tasklist.project'])
+            ->where(function ($inner) use ($like) {
+                $inner->where('name', 'like', $like)
+                    ->orWhere('description', 'like', $like);
+            })
+            ->where(function ($inner) use ($user, $tasklistIds) {
+                $inner->where('user_id', (int) $user->id);
+                if ($tasklistIds->isNotEmpty()) {
+                    $inner->orWhereIn('tasklist_id', $tasklistIds);
+                }
+                $inner->orWhereNull('tasklist_id');
+            })
+            ->orderByDesc('updated_at')
+            ->limit($perType * 2)
+            ->get()
+            ->filter(function ($task) use ($user, $projectIds) {
+                if ((int) ($task->user_id ?? 0) === (int) $user->id) {
+                    return true;
+                }
+                if (empty($task->tasklist_id)) {
+                    return $this['api']->alterApiUserIsManagement($user)
+                        || $this['api']->alterApiUserSeesAllProjects($user);
+                }
+                $projectId = (int) ($task->tasklist->project_id ?? 0);
+                return $projectId > 0 && in_array($projectId, $projectIds, true);
+            })
+            ->take($perType)
+            ->values();
+
+        $this['api']['apiTaskViewer'] = $user;
+        foreach ($tasks as $task) {
+            $formatted = $this['api']->alterApiFormatTask($task);
+            $results['tasks'][] = $formatted;
+            $subtitleParts = array_filter([
+                $formatted['project']['name'] ?? null,
+                $formatted['group_name'] ?? null,
+                $formatted['assignee_name'] ?? null,
+            ]);
+            $items[] = [
+                'type' => 'task',
+                'id' => (int) $task->id,
+                'title' => (string) (($formatted['title'] ?? $task->name) ?: ('Görev #' . $task->id)),
+                'subtitle' => implode(' · ', $subtitleParts),
+                'href' => '/tasks?open=' . (int) $task->id,
+            ];
+        }
+        unset($this['api']['apiTaskViewer']);
+    }
+
+    $typeRank = [
+        'project' => 0,
+        'person' => 1,
+        'communication' => 2,
+        'file' => 3,
+        'task' => 4,
+    ];
+    usort($items, function ($left, $right) use ($typeRank) {
+        $leftRank = $typeRank[$left['type'] ?? ''] ?? 99;
+        $rightRank = $typeRank[$right['type'] ?? ''] ?? 99;
+        if ($leftRank !== $rightRank) {
+            return $leftRank <=> $rightRank;
+        }
+        return strcasecmp((string) ($left['title'] ?? ''), (string) ($right['title'] ?? ''));
+    });
 
     return $this['api']->alterApiJson([
         'success' => true,
         'query' => $q,
+        'items' => array_values($items),
         'results' => $results,
     ]);
 }
@@ -170,7 +542,7 @@ function handleAudit($user)
                 'action' => 'project.view',
                 'entity' => 'project',
                 'entity_id' => $project->id,
-                'summary' => $project->name,
+                'summary' => $this['api']->alterApiProjectDisplayName($project),
                 'at' => optional($project->updated_at)->toAtomString(),
             ];
         }

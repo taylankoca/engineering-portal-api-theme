@@ -310,7 +310,7 @@ function buildWidgets($user, array $projectIds)
 
     $pendingApprovals = collect();
     $approverFormIds = Approver::where('type', 'user')->where('user_id', $user->id)->pluck('form_id');
-    $groupIds = $user->groups ? $user->groups->pluck('id')->toArray() : [];
+    $groupIds = $this['api']->alterApiVisibleGroupIds($user);
     if (!empty($groupIds)) {
         $approverFormIds = $approverFormIds->merge(
             Approver::where('type', 'group')->whereIn('group_id', $groupIds)->pluck('form_id')

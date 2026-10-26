@@ -64,6 +64,10 @@ function handleCollection($user, $method)
         return $this['api']->alterApiError('Method not allowed', 405);
     }
 
+    if (!$this['api']->alterApiUserCanMaintainRecords($user)) {
+        return $this['api']->alterApiError('Envanter ekleme yalnızca Yönetim ve Bilgi Teknolojileri gruplarına açıktır', 403);
+    }
+
     $input = $this['api']->alterApiParsePayload(true);
 
     if (empty($input['name']) && empty($input['title'])) {
@@ -74,8 +78,10 @@ function handleCollection($user, $method)
     $inventory->user_id = $user->id;
     $inventory->name = trim((string) ($input['name'] ?? $input['title']));
 
-    if (isset($input['description']) && \Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
-        $inventory->description = trim((string) $input['description']);
+    if (\Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
+        $inventory->description = array_key_exists('description', $input)
+            ? trim((string) $input['description'])
+            : null;
     }
 
     if (Input::hasFile('photo')) {
@@ -108,16 +114,17 @@ function handleItem($user, $inventoryId, $method)
     }
 
     $isOwner = (int) $inventory->user_id === (int) $user->id;
+    $canMaintain = $this['api']->alterApiUserCanMaintainRecords($user);
     $canRead = $isOwner
-        || $this['api']->alterApiUserCanMaintainRecords($user)
+        || $canMaintain
         || $this['api']->alterApiUserIsOrgAdmin($user);
 
     if (!$canRead) {
         return $this['api']->alterApiError('Bu kayda erişim yetkiniz yok', 403);
     }
 
-    if ($method !== 'GET' && !$this['api']->alterApiUserCanMaintainRecords($user)) {
-        return $this['api']->alterApiError('Bu işlem için Yönetim veya Bilgi İşlem grubu gereklidir', 403);
+    if ($method !== 'GET' && !$canMaintain) {
+        return $this['api']->alterApiError('Envanter düzenleme yalnızca Yönetim ve Bilgi Teknolojileri gruplarına açıktır', 403);
     }
 
     $owner = $inventory->user_id ? User::find((int) $inventory->user_id) : null;
@@ -139,7 +146,7 @@ function handleItem($user, $inventoryId, $method)
         }
 
         if (array_key_exists('description', $payload) && \Schema::hasColumn('livstag_usermanager_inventories', 'description')) {
-            $inventory->description = $payload['description'];
+            $inventory->description = trim((string) $payload['description']);
         }
 
         if (Input::hasFile('photo')) {

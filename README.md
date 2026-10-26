@@ -1,11 +1,11 @@
 # Engineering Portal API Theme
 
 October CMS **1.x** theme that exposes JSON REST endpoints for `engineering-portal-api.livstag.com`.  
-The Next.js portal (`engineering-portal.livstag.com`) consumes these APIs.
+The Next.js demo (`engineering-portal-demo.livstag.com`) consumes these APIs. The brochure is `engineering-portal.livstag.com`.
 
 This theme has **no frontend UI** — only CMS pages under `pages/api/` that return JSON.
 
-Runtime version is **`3.1.0`** (`alterApiVersion()` in `layouts/api.htm`, also `GET /` and `GET /api/system/health`).
+Runtime version is **`3.4.0`** (`alterApiVersion()` in `layouts/api.htm`, also `GET /` and `GET /api/system/health`).
 
 ## Requirements
 
@@ -16,7 +16,7 @@ Runtime version is **`3.1.0`** (`alterApiVersion()` in `layouts/api.htm`, also `
 
 ## Install
 
-Copy this folder to `themes/alter-portal-2026-api-theme/` and activate it in **Settings → Front-end theme**.
+Copy this folder to `themes/engineering-portal-api-theme/` and activate it in **Settings → Front-end theme**.
 
 Ensure Livstag plugins are installed and migrations have run.
 
@@ -32,7 +32,7 @@ Ensure Livstag plugins are installed and migrations have run.
 The whole API is **11 pages** under `pages/api/` plus `home.htm`. Each page owns a root and resolves every detail through sub-paths of that root.
 
 ```
-alter-portal-2026-api-theme/
+engineering-portal-api-theme/
 ├── layouts/
 │   └── api.htm            # Shared API helpers + empty markup
 ├── pages/
@@ -66,7 +66,7 @@ alter-portal-2026-api-theme/
 | `calendar.htm` | `/api/calendar` | JWT | `layers`, `events`, `events/:id` |
 | `vehicles.htm` | `/api/vehicles` | JWT | `:id`, `calendar`, `reservations`, `reservations/:id`, `reservations/:id/cancel` |
 | `settings.htm` | `/api/settings` | JWT | `profile`, `password`, `preferences`, `feedback`, `notifications…` |
-| `system.htm` | `/api/system` | mixed | *(empty → health)*, `health` *(open)*, `search`, `audit` |
+| `system.htm` | `/api/system` | mixed | *(empty → health)*, `health` *(open)*, `search`, `audit`, `request-logs` *(yalnızca BT)* |
 
 Unauthenticated endpoints: `GET /`, `GET /api/system`, `GET /api/system/health`, `POST /api/auth/login`, and CORS `OPTIONS`. Everything else requires `Authorization: Bearer {access_token}`.
 
