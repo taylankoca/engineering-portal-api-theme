@@ -2955,7 +2955,8 @@ function alterApiValidateDownloadRequest($user, array $input)
         if (!$fileModel) {
             return $this->alterApiError('Dosya bulunamadı', 404);
         }
-        if (!$this->alterApiUserCanAccessProject($user, $fileModel->project_id)) {
+        if (!$this->alterApiFileIsGeneral($fileModel)
+            && !$this->alterApiUserCanAccessProject($user, $fileModel->project_id)) {
             return $this->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
         }
         if (!$this->alterApiFileVisibleToUser($user, $fileModel)) {
@@ -3072,7 +3073,8 @@ function alterApiFulfillDownloadTicket($user, array $record)
         if (!$fileModel) {
             return $this->alterApiError('Dosya bulunamadı', 404);
         }
-        if (!$this->alterApiUserCanAccessProject($user, $fileModel->project_id)
+        if ((!$this->alterApiFileIsGeneral($fileModel)
+                && !$this->alterApiUserCanAccessProject($user, $fileModel->project_id))
             || !$this->alterApiFileVisibleToUser($user, $fileModel)) {
             return $this->alterApiError('Bu dosyaya erişim yetkiniz yok', 403);
         }

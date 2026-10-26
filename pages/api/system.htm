@@ -28,6 +28,7 @@ function onStart()
         'audit' => 'GET, OPTIONS',
         'request-logs' => 'GET, OPTIONS',
         'webhooks' => 'POST, OPTIONS',
+        'reset-demo' => 'POST, OPTIONS',
     ];
 
     if (!isset($allowedMethods[$section])) {
@@ -58,6 +59,10 @@ function onStart()
     $user = $this['api']->alterApiAuthenticate();
     if ($user instanceof \Illuminate\Http\JsonResponse) {
         return $user;
+    }
+
+    if ($section === 'reset-demo') {
+        return $this->handleDemoReset($user);
     }
 
     if ($section === 'search') {
@@ -605,6 +610,76 @@ function handleAudit($user)
 function handleIncomingWebhook()
 {
     return $this['api']->alterApiError('Yazışma API üzerinden oluşturulamaz', 405);
+}
+
+function handleDemoReset($user)
+{
+    $flag = strtolower(trim((string) env('DEMO_RESET_ENABLED', '')));
+    if (!in_array($flag, ['1', 'true', 'yes'], true)) {
+        return $this['api']->alterApiError('Bilinmeyen bölüm: reset-demo', 404);
+    }
+
+    if (!$user) {
+        return $this['api']->alterApiError('Oturum gerekli', 401);
+    }
+
+    $config = config('database.connections.mysql');
+    $database = (string) ($config['database'] ?? '');
+    if ($database !== 'engineering_portal_api') {
+        return $this['api']->alterApiError('Bu veritabanı sıfırlanamaz', 403);
+    }
+
+    $dump = '/var/backups/engineering-portal-api-demo.sql.gz';
+    if (!is_file($dump) || filesize($dump) < 10000) {
+        return $this['api']->alterApiError('Demo yedeği bulunamadı', 500);
+    }
+
+    $lockPath = '/tmp/engineering-portal-demo-reset.lock';
+    $lock = fopen($lockPath, 'c');
+    if (!$lock || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock) {
+            fclose($lock);
+        }
+        return $this['api']->alterApiError('Sıfırlama zaten sürüyor', 409);
+    }
+
+    @set_time_limit(180);
+    $cnf = tempnam(sys_get_temp_dir(), 'epdemo');
+    $code = 1;
+    try {
+        if (!$cnf) {
+            return $this['api']->alterApiError('Veritabanı sıfırlanamadı', 500);
+        }
+        chmod($cnf, 0600);
+        $password = str_replace(["\\", "\"", "\n", "\r"], ["\\\\", "\\\"", '', ''], (string) ($config['password'] ?? ''));
+        $ini = "[client]\n"
+            . 'host=' . (string) ($config['host'] ?: '127.0.0.1') . "\n"
+            . 'user=' . (string) $config['username'] . "\n"
+            . 'password="' . $password . "\"\n";
+        file_put_contents($cnf, $ini);
+        \DB::disconnect('mysql');
+
+        $script = 'gzip -dc ' . escapeshellarg($dump)
+            . ' | mysql --defaults-extra-file=' . escapeshellarg($cnf)
+            . ' ' . escapeshellarg($database);
+        $command = 'bash -o pipefail -c ' . escapeshellarg($script);
+        exec($command, $output, $code);
+    } finally {
+        if ($cnf && is_file($cnf)) {
+            @unlink($cnf);
+        }
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+
+    if ($code !== 0) {
+        return $this['api']->alterApiError('Veritabanı sıfırlanamadı', 500);
+    }
+
+    return $this['api']->alterApiJson([
+        'success' => true,
+        'message' => 'Demo veritabanı sıfırlandı',
+    ]);
 }
 ?>
 ==
